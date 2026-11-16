@@ -25,7 +25,7 @@ struct MaskView: View {
     private var controls: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Find threshold for masking PSM").font(.title3.bold())
-            Text("Overlay = mask (class colours in Multi-Level Otsu)  |  + = centroid").foregroundStyle(.secondary)
+            Text("Overlay = mask (class colours in Multi-Level Otsu)  |  + = centre of the mask").foregroundStyle(.secondary)
             PathField(placeholder: "ND2 or TIF file", path: $model.path, types: [.nd2, .tiff]) { model.load() }
             Button("Load") { model.load() }
 
@@ -67,6 +67,11 @@ struct MaskView: View {
             }
             .disabled(model.method == .multiotsu)
             Toggle("Invert Mask", isOn: $model.invert).toggleStyle(.checkbox)
+            Picker("Centre:", selection: $model.centre) {
+                Text("Centroid").tag(MaskCentre.centroid)
+                Text("Median").tag(MaskCentre.median)
+            }
+            .help("The point of the mask that the alignment uses as the position of the body. Centroid is the mean position of the mask pixels. Median is their middle position, which a small part of the mask far from the body moves less.")
 
             Divider()
             Button("Apply to current T") { model.applyToCurrentT() }

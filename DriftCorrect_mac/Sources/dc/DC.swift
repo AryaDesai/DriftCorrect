@@ -112,8 +112,12 @@ struct ZOptionGroup: ParsableArguments {
     }
 }
 
-/// The settings of the xy alignment by image matching.
+/// The settings of the xy alignment.
 struct XYOptionGroup: ParsableArguments {
+    @Option(name: [.customLong("xy-method"), .customLong("xy_method")],
+            help: "image matches the image of each timepoint with the timepoint before it (default). centroid moves the centre of the embryo mask to the centre of the frame, as the original script did, and uses none of the other xy options.")
+    var xyMethod = "image"
+
     @Option(name: [.customLong("xy-channel"), .customLong("xy_channel")],
             help: "The channel that image matching compares, given as a name or as an index that starts at 0. A nuclear marker is the best choice. The default is the threshold channel of the YAML file.")
     var xyChannel: String?
@@ -134,10 +138,6 @@ struct XYOptionGroup: ParsableArguments {
             help: "The number of timepoints over which the position of the body and the turn are averaged (default 10).")
     var xySmoothing: Double?
 
-    @Option(name: [.customLong("xy-mask-metric"), .customLong("xy_mask_metric")],
-            help: "The mask center used to hold the body in place: centroid or median (default centroid).")
-    var xyMaskMetric = "centroid"
-
     @Option(name: [.customLong("xy-max-angle"), .customLong("xy_max_angle")],
             help: "The largest turn between two neighbouring timepoints that image matching looks for, in degrees (default 3). With 0 the matching only shifts.")
     var xyMaxAngle: Double?
@@ -146,15 +146,19 @@ struct XYOptionGroup: ParsableArguments {
           help: "Do not correct rotation. Image matching then only shifts.")
     var xyNoRotation = false
 
+    func method() throws -> XYMethod {
+        switch xyMethod.lowercased() {
+        case "image": return .imageMatching
+        case "centroid": return .maskCentre
+        default: throw ValidationError("--xy-method must be image or centroid")
+        }
+    }
+
     func make() throws -> XYMatchOptions {
         var o = XYMatchOptions()
         (o.channelIndex, o.channelName) = parseChannel(xyChannel)
         o.region = try parseRegion(xyRegion, box: xyBox, prefix: "xy", default: .wholeFrame)
         o.holdInPlace = !xyNoHold
-        guard let metric = MaskMetric(rawValue: xyMaskMetric) else {
-            throw ValidationError("--xy-mask-metric must be centroid or median")
-        }
-        o.maskMetric = metric
         if let v = xySmoothing {
             guard v.isFinite, v >= 0 else { throw ValidationError("--xy-smoothing must be 0 or a positive number of timepoints") }
             o.smoothing = v
@@ -197,12 +201,12 @@ struct Convert: ParsableCommand {
 }
 
 struct Align: ParsableCommand {
-    static let configuration = CommandConfiguration(abstract: "Align an embryo movie in xy by image matching, and optionally correct z drift.")
+    static let configuration = CommandConfiguration(abstract: "Align an embryo movie in xy, by image matching or by the centre of the embryo mask, and optionally correct z drift.")
 
     @Argument(help: "An OME-TIFF or ND2 movie.")
     var movie: String
 
-    @Option(help: "Threshold YAML from the Mask tool. It is needed to hold the body in place and to follow the embryo mask.")
+    @Option(help: "Threshold YAML from the Mask tool. It is needed for the centroid method, to hold the body in place and to follow the embryo mask.")
     var yaml: String?
 
     @Option(help: "Frames per second of the movies (default: 2).")
@@ -229,6 +233,7 @@ struct Align: ParsableCommand {
 
     func run() throws {
         var o = AlignOptions(source: URL(fileURLWithPath: movie), yaml: yaml.map { URL(fileURLWithPath: $0) })
+        o.xyMethod = try xy.method()
         o.xyMatching = try xy.make()
         if zCorrect { o.zCorrection = try z.make() }
         o.fps = fps
@@ -398,7 +403,7 @@ struct ND2Info: ParsableCommand {
 }
 
 struct Bench: ParsableCommand {
-    static let configuration = CommandConfiguration(abstract: "Time the Gaussian and the shift with rotation on CPU and Metal.")
+    static let configuration = CommandConfiguration(abstract: "Time the Gaussian, the shift, and the shift with rotation on CPU and Metal.")
     @Option var size = 1024
     @Option var sigma = 30.0
     @Option var planes = 82
@@ -423,12 +428,15 @@ struct Bench: ParsableCommand {
         for backend in [CPUBackend() as ComputeBackend, MetalBackend.best()] {
             var g = img
             let tg = try median(7) { g = try backend.gaussian(img, sigma: sigma) }
+            let ts = try median(7) {
+                _ = try backend.shift(frame, pad: Padding(top: 10, bottom: 10, left: 10, right: 10), dy: 3.37, dx: -2.61)
+            }
             let move = Rigid.shift(dx: -2.61, dy: 3.37).after(Rigid.rotation(degrees: 4, aboutX: Double(size) / 2, y: Double(size) / 2))
             let tw = try median(7) {
                 _ = try backend.warp(frame, pad: Padding(top: 10, bottom: 10, left: 10, right: 10), transform: move)
             }
-            print(String(format: "%@: gaussian %dx%d sigma %.0f: %.1f ms | shift with rotation of %d planes: %.1f ms | checksum %.3f",
-                         backend.name, size, size, sigma, tg * 1000, planes, tw * 1000, g.pixels[n / 2]))
+            print(String(format: "%@: gaussian %dx%d sigma %.0f: %.1f ms | shift of %d planes: %.1f ms | shift with rotation: %.1f ms | checksum %.3f",
+                         backend.name, size, size, sigma, tg * 1000, planes, ts * 1000, tw * 1000, g.pixels[n / 2]))
         }
     }
 }

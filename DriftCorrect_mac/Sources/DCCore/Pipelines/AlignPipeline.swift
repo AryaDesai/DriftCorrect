@@ -1,10 +1,20 @@
 import Foundation
 
-/// The Align tool. Pass 1 finds the xy movement of every timepoint by image matching, as `XYMatch` describes, and
-/// can hold the body in place with the embryo mask, as `Anchor` describes. With `zCorrection` set, it also measures
-/// the z drift, as `ZDrift` describes. Pass 2 moves every timepoint and writes the output, which is
-/// `{stem}_xy.ome.tif`, or `{stem}_xy_z.ome.tif` and `{stem}_xy_z_shifts.csv` with z correction. Movies are encoded
-/// while the frames pass through.
+/// How the Align tool finds the xy movement of a timepoint.
+public enum XYMethod: Sendable {
+    /// Each timepoint is matched with the one before it, as `XYMatch` describes. The body can be held in place with
+    /// the embryo mask, as `Anchor` describes.
+    case imageMatching
+    /// The centre of the embryo mask is moved to the centre of the frame at every timepoint, as the original
+    /// `centroid_align_xy.py` did. The image is shifted and never turned, and the output equals that script in
+    /// every pixel.
+    case maskCentre
+}
+
+/// The Align tool. Pass 1 finds the xy movement of every timepoint with the method in `xyMethod`. With `zCorrection`
+/// set, it also measures the z drift, as `ZDrift` describes. Pass 2 moves every timepoint and writes the output,
+/// which is `{stem}_xy.ome.tif`, or `{stem}_xy_z.ome.tif` and `{stem}_xy_z_shifts.csv` with z correction. Movies are
+/// encoded while the frames pass through.
 public struct AlignOptions {
     /// The OME-TIFF or ND2 movie to align.
     public var source: URL
@@ -13,7 +23,8 @@ public struct AlignOptions {
     public var fps: Double = 2
     public var enlargeCanvas = true
     public var lowMemory = false
-    /// Settings of the xy alignment by image matching.
+    public var xyMethod = XYMethod.imageMatching
+    /// Settings of the xy alignment by image matching. The mask centre method does not use them.
     public var xyMatching = XYMatchOptions()
     /// Settings of the z correction. When nil, only the xy alignment runs.
     public var zCorrection: ZCorrectionOptions?
@@ -26,6 +37,7 @@ public struct AlignResult {
     public var movies: [URL] = []
     /// `transforms[p][i]` places a written timepoint of embryo `p` in the output, before the canvas padding. `i`
     /// counts the timepoints that are written. `shifts[p][i]` holds how far the same transform moves the frame centre.
+    /// With the mask centre method it is the shift itself.
     public var shifts: [[(dy: Double, dx: Double)]] = []
     public var transforms: [[Rigid]] = []
     /// The z correction of each embryo. `zSteps` holds what was measured at every timepoint and `zPlans` holds
@@ -133,25 +145,37 @@ public final class AlignPipeline {
         let zChannel = try zopt?.resolveChannel(names: names, count: src.c, fallback: thresholdChannel) ?? 0
         let xyChannel = try resolveChannel(index: xy.channelIndex, name: xy.channelName, names: names, count: src.c,
                                            fallback: thresholdChannel, label: "XY")
-        // The embryo mask is needed to hold the body in place, and for image matching or z correction that follow it.
-        let needsMask = xy.holdInPlace || xy.region == .embryoMask || zopt?.region == .embryoMask
+        let centred = options.xyMethod == .maskCentre
+        // The embryo mask is needed for the mask centre method, to hold the body in place, and for image matching or
+        // z correction that follow it.
+        let needsMask = centred || xy.holdInPlace || xy.region == .embryoMask || zopt?.region == .embryoMask
         guard !needsMask || cfg != nil else {
             throw DCError("These settings need an embryo mask, and no threshold YAML file was given.")
         }
-        ctx.log("  XY: image matching of \(name(xyChannel)) (index \(xyChannel)), following \(describe(xy.region))")
-        ctx.log(xy.holdInPlace ? "      The \(xy.maskMetric.rawValue) of the embryo mask holds the body in place, averaged over \(PyFormat.g(xy.smoothing)) timepoints."
-                               : "      The body is not held in place.")
+        let centre = cfg?.parameters.centre.rawValue ?? ""
+        if centred {
+            ctx.log("  XY: the \(centre) of the embryo mask is moved to the centre of the frame")
+        } else {
+            ctx.log("  XY: image matching of \(name(xyChannel)) (index \(xyChannel)), following \(describe(xy.region))")
+            ctx.log(xy.holdInPlace ? "      The \(centre) of the embryo mask holds the body in place, averaged over \(PyFormat.g(xy.smoothing)) timepoints."
+                                   : "      The body is not held in place.")
+        }
         let midX = Double(src.x - 1) / 2, midY = Double(src.y - 1) / 2
         if let z = zopt { ctx.log("  Z correction: \(name(zChannel)) (index \(zChannel)), following \(describe(z.region))") }
 
         ctx.log("\n--- Pass 1: precomputing shifts ---")
-        // The step that moves each kept timepoint onto the kept one before it, and the pose of the body.
+        // With image matching, the step that moves each kept timepoint onto the kept one before it, and the pose of
+        // the body.
         var steps = [[Rigid]](repeating: [], count: P), poses = [[BodyPose?]](repeating: [], count: P)
+        // The shift of each kept timepoint. The mask centre method measures it in pass 1, and image matching fills
+        // it in from the transforms after pass 1.
+        var shifts = [[(dy: Double, dx: Double)]](repeating: [], count: P)
         struct Item {
             var frame: Volume
             var detection: Detection.Result?
             var gray: [[UInt8]]
-            var xy: XYFrame
+            /// The image prepared for matching. It is nil with the mask centre method, which does not match images.
+            var xy: XYFrame?
         }
         for p in 0..<P {
             ctx.log("\n  Embryo \(p)/\(P - 1):")
@@ -170,29 +194,44 @@ public final class AlignPipeline {
                     let detection = needsMask ? try Detection.computeShift(frame: frame, params: try cfg!.params(forTimepoint: t),
                                                                            backend: self.backend) : nil
                     var gray: [[UInt8]] = []
-                    let xy: XYFrame
+                    var xy: XYFrame?
                     if unaligned != nil {
                         let projections = try self.backend.maxProjectAll(frame)
                         gray = ChannelMovies.grayFrames(projections)
-                        xy = XYMatch.prepare(projections[xyChannel])
-                    } else {
+                        if !centred { xy = XYMatch.prepare(projections[xyChannel]) }
+                    } else if !centred {
                         xy = XYMatch.prepare(try self.backend.maxProjectZ(frame, channel: xyChannel))
                     }
                     cache.put(p * T + t, frame)
                     return Item(frame: frame, detection: detection, gray: gray, xy: xy)
                 }, consume: { t, item in
                     // The xy movement of this timepoint. `step` moves it onto the last kept timepoint.
-                    var step = Rigid.identity, cost = 0.0, weak = false
-                    if let prev = previous {
-                        let region = XYMatch.region(xy.region, mask: prev.mask, toFirst: toFirst,
-                                                    width: item.xy.width, height: item.xy.height)
-                        let m = XYMatch.match(prev.frame, item.xy, region: region, maximumAngle: xy.maximumAngle)
-                        step = m.step; cost = m.cost; weak = m.weak
+                    var step = Rigid.identity
+                    var line: String
+                    // The shift that moves the centre of the mask to the centre of the frame, for the mask centre method.
+                    var shift = (dy: 0.0, dx: 0.0)
+                    if let current = item.xy {
+                        var cost = 0.0, weak = false
+                        if let prev = previous {
+                            let region = XYMatch.region(xy.region, mask: prev.mask, toFirst: toFirst,
+                                                        width: current.width, height: current.height)
+                            let m = XYMatch.match(prev.frame, current, region: region, maximumAngle: xy.maximumAngle)
+                            step = m.step; cost = m.cost; weak = m.weak
+                        }
+                        let moved = step.apply(x: midX, y: midY)
+                        line = Masking.shiftLine(moved.y - midY, moved.x - midX) + PyFormat.fmt("  angle=%+6.2f", step.degrees)
+                            + "  mismatch " + (cost.isFinite ? PyFormat.fmt("%.3f", cost) : "--")
+                        if weak { line += "  [weak match]" }
+                    } else {
+                        shift = (item.detection!.dy, item.detection!.dx)
+                        // The z comparison moves this timepoint onto the last kept one. With this method that move is
+                        // the difference of the two shifts in whole pixels.
+                        if let last = shifts[p].last {
+                            step = Rigid.shift(dx: Double(Shift.pyRound(shift.dx) - Shift.pyRound(last.dx)),
+                                               dy: Double(Shift.pyRound(shift.dy) - Shift.pyRound(last.dy)))
+                        }
+                        line = Masking.shiftLine(shift.dy, shift.dx)
                     }
-                    let moved = step.apply(x: midX, y: midY)
-                    var line = Masking.shiftLine(moved.y - midY, moved.x - midX) + PyFormat.fmt("  angle=%+6.2f", step.degrees)
-                        + "  mismatch " + (cost.isFinite ? PyFormat.fmt("%.3f", cost) : "--")
-                    if weak { line += "  [weak match]" }
                     let onFirst = toFirst.after(step)
                     // Z correction compares each timepoint with earlier ones after moving it onto them in xy.
                     var keep = true
@@ -208,9 +247,15 @@ public final class AlignPipeline {
                     // A dropped timepoint is not stored, so the next timepoint is matched to the last kept one.
                     if keep {
                         toFirst = onFirst
-                        previous = (item.xy, item.detection?.mask)
-                        steps[p].append(step)
-                        poses[p].append(xy.holdInPlace ? item.detection?.mask.flatMap { Anchor.pose(of: $0, metric: xy.maskMetric) } : nil)
+                        if let current = item.xy {
+                            previous = (current, item.detection?.mask)
+                            steps[p].append(step)
+                            // The pose is the centre of the mask. An empty mask has no centre.
+                            let found = xy.holdInPlace ? item.detection.flatMap { $0.mask?.bits.contains(true) == true ? $0 : nil } : nil
+                            poses[p].append(found.map { BodyPose(x: $0.centre.x, y: $0.centre.y) })
+                        } else {
+                            shifts[p].append(shift)
+                        }
                         try unaligned?.append(item.gray)
                     }
                     ctx.progress("Pass 1: shifts (embryo \(p))", t + 1, T)
@@ -226,14 +271,19 @@ public final class AlignPipeline {
         // Work out where every timepoint goes in the output.
         var transforms: [[Rigid]] = []
         for p in 0..<P {
+            if centred {
+                transforms.append(shifts[p].map { Rigid.shift(dx: $0.dx, dy: $0.dy) })
+                continue
+            }
             let held = xy.holdInPlace && !poses[p].contains(where: { $0 == nil })
             if xy.holdInPlace && !held {
                 ctx.log("\n  The embryo mask of embryo \(p) is empty at some timepoint, so the body is not held in place.")
             }
-            transforms.append(Anchor.transforms(steps: steps[p], poses: held ? poses[p] : nil, smoothing: xy.smoothing,
-                                                width: src.x, height: src.y))
+            let placed = Anchor.transforms(steps: steps[p], poses: held ? poses[p] : nil, smoothing: xy.smoothing,
+                                           width: src.x, height: src.y)
+            transforms.append(placed)
+            shifts[p] = placed.map { let q = $0.apply(x: midX, y: midY); return (q.y - midY, q.x - midX) }
         }
-        let shifts = transforms.map { $0.map { m -> (dy: Double, dx: Double) in let q = m.apply(x: midX, y: midY); return (q.y - midY, q.x - midX) } }
         result.shifts = shifts
         result.transforms = transforms
 
@@ -242,9 +292,14 @@ public final class AlignPipeline {
         ctx.log("\nShift summary (pixels):")
         ctx.log(PyFormat.fmt("  dy  min=%+.1f  max=%+.1f  mean=%+.1f", dys.min() ?? 0, dys.max() ?? 0, mean(dys)))
         ctx.log(PyFormat.fmt("  dx  min=%+.1f  max=%+.1f  mean=%+.1f", dxs.min() ?? 0, dxs.max() ?? 0, mean(dxs)))
-        let angles = transforms.flatMap { $0.map { $0.degrees } }
-        ctx.log(PyFormat.fmt("  angle  min=%+.1f  max=%+.1f degrees", angles.min() ?? 0, angles.max() ?? 0))
-        let pad = options.enlargeCanvas ? Padding.covering(transforms: transforms.flatMap { $0 }, width: src.x, height: src.y) : .none
+        var pad = Padding.none
+        if centred {
+            if options.enlargeCanvas { pad = Padding.covering(dys: dys, dxs: dxs) }
+        } else {
+            let angles = transforms.flatMap { $0.map { $0.degrees } }
+            ctx.log(PyFormat.fmt("  angle  min=%+.1f  max=%+.1f degrees", angles.min() ?? 0, angles.max() ?? 0))
+            if options.enlargeCanvas { pad = Padding.covering(transforms: transforms.flatMap { $0 }, width: src.x, height: src.y) }
+        }
         ctx.log("\nCanvas padding:  top=\(pad.top)  bottom=\(pad.bottom)  left=\(pad.left)  right=\(pad.right)")
         let Y = src.y + pad.top + pad.bottom, X = src.x + pad.left + pad.right
         ctx.log("  Expanded canvas: Y=\(Y)  X=\(X)")
@@ -278,8 +333,10 @@ public final class AlignPipeline {
                 try orderedPipeline(count: kept.count, width: width, context: ctx, produce: { index -> (Volume, [[UInt8]]) in
                     let t = kept[index]
                     let frame = try cache.take(p * T + t) ?? src.readFrame(t: t, p: p)
-                    // The transforms hold the kept timepoints only.
-                    var out = try self.backend.warp(frame, pad: pad, transform: transforms[p][index])
+                    // The shifts and the transforms hold the kept timepoints only.
+                    let s = shifts[p][index]
+                    var out = centred ? try self.backend.shift(frame, pad: pad, dy: s.dy, dx: s.dx)
+                                      : try self.backend.warp(frame, pad: pad, transform: transforms[p][index])
                     var gray: [[UInt8]] = []
                     if aligned != nil { gray = ChannelMovies.grayFrames(try self.backend.maxProjectAll(out)) }
                     // Move whole slices and leave the gaps empty. The movie frames are made before this step

@@ -60,6 +60,20 @@ final class MetalParityTests: XCTestCase {
         return v
     }
 
+    func testShiftBitExact() throws {
+        for type in [SampleType.uint16, .float32, .uint8] {
+            let frame = volume(c: 2, z: 3, y: 101, x: 87, type: type, seed: 7)
+            for (dy, dx, pad) in [(2.3, -1.7, Padding.none), (13.370158730158735, -7.654321098765432, Padding(top: 0, bottom: 14, left: 8, right: 0)),
+                                  (-0.5, 0.25, Padding(top: 3, bottom: 3, left: 3, right: 3)), (2.5, -3.5, Padding.none)] {
+                let a = try gpu.shift(frame, pad: pad, dy: dy, dx: dx)
+                let b = try cpu.shift(frame, pad: pad, dy: dy, dx: dx)
+                let pa = UnsafeBufferPointer(start: a.storage.raw.assumingMemoryBound(to: UInt16.self), count: a.elementCount)
+                let pb = UnsafeBufferPointer(start: b.storage.raw.assumingMemoryBound(to: UInt16.self), count: b.elementCount)
+                XCTAssertTrue(pa.elementsEqual(pb), "\(type) dy=\(dy) dx=\(dx)")
+            }
+        }
+    }
+
     func testWarpMatchesCPU() throws {
         for type in [SampleType.uint16, .float32, .uint8] {
             let frame = volume(c: 2, z: 3, y: 101, x: 87, type: type, seed: 11)

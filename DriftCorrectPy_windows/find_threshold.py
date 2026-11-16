@@ -1,7 +1,7 @@
 """find_threshold.py — interactive threshold tuning for embryo masking (the Mask tool).
 
 Load an ND2 or TIFF file, pick a channel and tune sigma, method and
-percentile while the mask overlay and centroid crosshair update. Save writes
+percentile while the mask overlay and the crosshair at the centre of the mask update. Save writes
 one YAML per embryo in the schema that centroid_align_xy.py reads.
 
 Frames are read on demand: the Z max projection of each (t, position) is kept
@@ -204,7 +204,7 @@ class ThresholdApp(QWidget):
         title = QLabel("Find threshold for masking PSM")
         title.setStyleSheet("font: bold 14pt;")
         ctrl.addWidget(title)
-        legend = QLabel("Overlay = mask (class colours in Multi-Level Otsu)  |  + = centroid")
+        legend = QLabel("Overlay = mask (class colours in Multi-Level Otsu)  |  + = centre of the mask")
         legend.setWordWrap(True)
         legend.setStyleSheet("color: gray;")
         ctrl.addWidget(legend)
@@ -264,6 +264,18 @@ class ThresholdApp(QWidget):
         self.invert_check = QCheckBox("Invert Mask")
         ctrl.addWidget(self.invert_check)
         self.invert_check.toggled.connect(lambda _: self._update())
+        # The point of the mask that the alignment uses as the position of the body. The crosshair marks it.
+        centre_layout = QHBoxLayout()
+        centre_layout.addWidget(QLabel("Centre:"))
+        self.centre_combo = QComboBox()
+        self.centre_combo.addItem("Centroid", "centroid")
+        self.centre_combo.addItem("Median", "median")
+        self.centre_combo.setToolTip("The point of the mask that the alignment uses as the position of the body. Centroid "
+                                     "is the mean position of the mask pixels. Median is their middle position, which a "
+                                     "small part of the mask far from the body moves less.")
+        self.centre_combo.currentIndexChanged.connect(lambda _: self._update())
+        centre_layout.addWidget(self.centre_combo, 1)
+        ctrl.addLayout(centre_layout)
 
         self._add_separator(ctrl)
         self._add_button(ctrl, "Apply to current T", self._apply_to_current_t)
@@ -480,6 +492,10 @@ class ThresholdApp(QWidget):
         if method == "multiotsu":
             params["levels"] = self.levels_spin.value()
             params["selected_levels"] = self._selected_levels()
+        # The centre is written only when it is the median. A file without it means the centroid, so a file that
+        # uses the centroid is written as before.
+        if self.centre_combo.currentData() == "median":
+            params["centre"] = "median"
         return params
 
     def _apply_to_current_t(self):
@@ -513,8 +529,8 @@ class ThresholdApp(QWidget):
 
     # ── Computation and drawing ──────────────────────────────────────────
 
-    def _compute(self, data, generation, t, p, ch_idx, sigma, method, percentile, invert, levels, selected):
-        """(image, smoothed, mask, centroid, class_map, thresholds) with the alignment's calculations.
+    def _compute(self, data, generation, t, p, ch_idx, sigma, method, percentile, invert, levels, selected, centre):
+        """(image, smoothed, mask, centre of the mask, class_map, thresholds) with the alignment's calculations.
 
         Runs on the worker thread only, which alone reads and writes the caches.
         """
@@ -536,30 +552,31 @@ class ThresholdApp(QWidget):
                                       for i in range(levels)]
                 self._class_key = (key, levels)
             class_map, thresholds = self._class_map, self._class_thresholds
-        mask, centroid = find_largest_mask_xy(smoothed, percentile, method=method, invert=invert, levels=levels,
-                                              selected_levels=selected, class_map=class_map)
-        return img, smoothed, mask, centroid, class_map, thresholds
+        mask, position = find_largest_mask_xy(smoothed, percentile, method=method, invert=invert, levels=levels,
+                                              selected_levels=selected, class_map=class_map, centre=centre)
+        return img, smoothed, mask, position, class_map, thresholds
 
     def _request_args(self):
-        """The current controls as _compute arguments (t, p, ch_idx, sigma, method, percentile, invert, levels, selected)."""
+        """The current controls as _compute arguments (t, p, ch_idx, sigma, method, percentile, invert, levels, selected,
+        centre)."""
         return (self.t_slider.value(), self.embryo_idx, self._channel_index(), self.sigma_slider.value(),
                 self._method_code(), self.pct_slider.value() * 0.5, self.invert_check.isChecked(),
-                self.levels_spin.value(), self._selected_levels())
+                self.levels_spin.value(), self._selected_levels(), self.centre_combo.currentData())
 
     def _work(self, request, data, generation, args):
         """One redraw on the worker thread. Skipped when a newer request is already queued."""
         if request != self._request:
             return
-        t, p, ch_idx, sigma, method, percentile, invert, levels, selected = args
+        t, p, ch_idx, sigma, method, percentile, invert, levels, selected, centre = args
         try:
-            img, smoothed, mask, centroid, class_map, thresholds = self._compute(data, generation, *args)
+            img, smoothed, mask, position, class_map, thresholds = self._compute(data, generation, *args)
             if data.T > 1:
                 data.prefetch((t + 1) % data.T, p)
-            rgba = np.ascontiguousarray(render_composite(img, mask, centroid, class_map=class_map))
+            rgba = np.ascontiguousarray(render_composite(img, mask, position, class_map=class_map))
             area = int(mask.sum())
             mean_val = float(img[mask].mean()) if mask.any() else 0.0
             cap = (f"Embryo {p}  |  Area: {area} px ({area / mask.size * 100:.1f}%)  |  "
-                   f"Centroid: ({centroid[1]:.1f}, {centroid[0]:.1f})  |  Mean intensity: {mean_val:.1f}")
+                   f"{centre.capitalize()}: ({position[1]:.1f}, {position[0]:.1f})  |  Mean intensity: {mean_val:.1f}")
             # The mask keeps only the largest component; below 100% the crosshair can
             # sit on a different structure than the coloured overlay suggests.
             if class_map is not None and selected:
@@ -586,7 +603,7 @@ class ThresholdApp(QWidget):
         request, args, result = message
         if request != self._request:
             return
-        t, p, ch_idx, sigma, method, percentile, invert, levels, selected = args
+        t, p, ch_idx, sigma, method, percentile, invert, levels, selected, centre = args
         if isinstance(result, Exception):
             self._stop_play()
             QMessageBox.critical(self, "Cannot read frame", f"T={t}, embryo {p}\n\n{result}")
@@ -602,7 +619,7 @@ class ThresholdApp(QWidget):
         if self.data is None:
             return
         args = self._request_args()
-        t, p, ch_idx, sigma, method, percentile, invert, levels, selected = args
+        t, p, ch_idx, sigma, method, percentile, invert, levels, selected, centre = args
 
         header = (f"T = {t}  |  {self.data.channel_names[ch_idx]}  |  sigma = {sigma}  |  "
                   f"method = {method}  |  percentile = {percentile}")
@@ -694,7 +711,7 @@ class ThresholdApp(QWidget):
         args = self._request_args()
         t, p = args[0], args[1]
         try:
-            img, _, mask, centroid, _, _ = self._pool.submit(self._compute, self.data, self._generation, *args).result()
+            img, _, mask, position, _, _ = self._pool.submit(self._compute, self.data, self._generation, *args).result()
         except Exception as e:
             QMessageBox.critical(self, "Cannot read frame", f"T={t}, embryo {p}\n\n{e}")
             return
@@ -715,7 +732,7 @@ class ThresholdApp(QWidget):
                     "mask_area_px": area,
                     "mask_area_pct": round(area / mask.size * 100, 2),
                     "mean_intensity": round(float(img[mask].mean()), 2) if mask.any() else 0.0,
-                    "centroid": [round(float(centroid[1]), 2), round(float(centroid[0]), 2)],
+                    "centroid": [round(float(position[1]), 2), round(float(position[0]), 2)],
                 }],
             },
         }

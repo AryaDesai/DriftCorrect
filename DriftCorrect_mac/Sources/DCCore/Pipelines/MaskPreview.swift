@@ -92,7 +92,7 @@ public enum MaskPreview {
     public struct Result {
         public var smoothed: Image2D
         public var mask: Mask2D
-        public var centroid: (y: Double, x: Double)
+        public var centre: (y: Double, x: Double)
         public var classMap: [Int32]?
         public var thresholds: [Double]
         public var area: Int
@@ -154,14 +154,14 @@ public enum MaskPreview {
         let r = try Masking.findLargestMask(smoothed, percentile: params.percentile, method: params.method,
                                             blockSize: params.blockSize, invert: params.invert, levels: params.levels,
                                             selectedLevels: params.method == "multiotsu" ? selected : params.selectedLevels,
-                                            classMap: classMap)
+                                            classMap: classMap, centre: params.centre)
         let area = r.mask.trueCount
         var inside = [Float]()
         inside.reserveCapacity(area)
         for i in 0..<r.mask.bits.count where r.mask.bits[i] { inside.append(raw.pixels[i]) }
         let meanValue = area > 0 ? Double(meanFloat32(inside)) : 0.0
         var cap = "Embryo \(embryo)  |  Area: \(area) px (" + PyFormat.fmt("%.1f", Double(area) / Double(r.mask.bits.count) * 100)
-            + "%)  |  Centroid: (" + PyFormat.fmt("%.1f, %.1f", r.centroid.x, r.centroid.y)
+            + "%)  |  " + (params.centre == .median ? "Median" : "Centroid") + ": (" + PyFormat.fmt("%.1f, %.1f", r.centre.x, r.centre.y)
             + ")  |  Mean intensity: " + PyFormat.fmt("%.1f", meanValue)
         if let map = classMap, !selected.isEmpty {
             let set = Set(selected.map(Int32.init))
@@ -172,7 +172,7 @@ public enum MaskPreview {
         }
         let hist = histogram(smoothed: smoothed, mask: r.mask, params: params, classMap: classMap,
                              thresholds: thresholds, selected: selected)
-        return Result(smoothed: smoothed, mask: r.mask, centroid: r.centroid, classMap: classMap,
+        return Result(smoothed: smoothed, mask: r.mask, centre: r.centre, classMap: classMap,
                       thresholds: thresholds, area: area, meanIntensity: meanValue, caption: cap, histogram: hist)
     }
 
@@ -236,7 +236,7 @@ public enum MaskPreview {
     /// Draw the gray image, a translucent overlay with alpha 100 and a cyan crosshair, as `render_embryo` does. The
     /// layers are combined with the integer arithmetic of `alpha_composite` in PIL. The result is RGBA bytes.
     /// The overlay covers exactly the final mask. It is red, or with a class map each pixel has its class colour.
-    public static func renderComposite(raw: Image2D, mask: Mask2D, centroid: (y: Double, x: Double),
+    public static func renderComposite(raw: Image2D, mask: Mask2D, centre: (y: Double, x: Double),
                                        classMap: [Int32]?) -> [UInt8] {
         let w = raw.width, h = raw.height
         var vmax = Stats.percentile(raw.pixels, 99.5)
@@ -272,7 +272,7 @@ public enum MaskPreview {
             }
         }
         // Draw the crosshair with arms that are 25 px long and 7 px wide.
-        let cy = Shift.pyRound(centroid.y), cx = Shift.pyRound(centroid.x)
+        let cy = Shift.pyRound(centre.y), cx = Shift.pyRound(centre.x)
         func fill(_ y0: Int, _ y1: Int, _ x0: Int, _ x1: Int) {
             let ya = max(0, y0), yb = min(h - 1, y1), xa = max(0, x0), xb = min(w - 1, x1)
             guard ya <= yb, xa <= xb else { return }
@@ -314,7 +314,8 @@ public enum MaskSave {
         let smoothed = try backend.gaussian(img, sigma: params.sigma)
         let r = try Masking.findLargestMask(smoothed, percentile: params.percentile, method: params.method,
                                             blockSize: params.blockSize, invert: params.invert, levels: params.levels,
-                                            selectedLevels: params.method == "multiotsu" ? (params.selectedLevels ?? []) : nil)
+                                            selectedLevels: params.method == "multiotsu" ? (params.selectedLevels ?? []) : nil,
+                                            centre: params.centre)
         let area = r.mask.trueCount
         var inside = [Float]()
         for i in 0..<r.mask.bits.count where r.mask.bits[i] { inside.append(img.pixels[i]) }
@@ -322,7 +323,7 @@ public enum MaskSave {
         let d = ThresholdYAML.Diagnostics(timePoint: t, savedAt: ThresholdYAML.nowISO(), embryoID: p, maskAreaPx: area,
                                           maskAreaPct: PyFormat.round(Double(area) / Double(r.mask.bits.count) * 100, 2),
                                           meanIntensity: mean,
-                                          centroidXY: (PyFormat.round(r.centroid.x, 2), PyFormat.round(r.centroid.y, 2)))
+                                          centroidXY: (PyFormat.round(r.centre.x, 2), PyFormat.round(r.centre.y, 2)))
         let doc = ThresholdYAML.document(parameters: params, perTimepoint: perTimepoint, sourceFile: source.url.path,
                                          t: source.t, p: source.p, y: source.y, x: source.x, diagnostics: d)
         let out = url(for: source, embryo: p, channel: params.channel)

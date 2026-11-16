@@ -30,6 +30,7 @@ public final class MetalBackend: ComputeBackend {
         }
         guard let library = try? device.makeLibrary(source: metalSource, options: options) else { return nil }
         let names = ["max_project_u16", "max_project_u8", "max_project_f32", "gaussian_pass",
+                     "shift_bilinear_u16", "shift_bilinear_f32", "shift_bilinear_u8",
                      "warp_u16", "warp_f32", "warp_u8"]
         for n in names {
             guard let f = library.makeFunction(name: n),
@@ -164,6 +165,65 @@ public final class MetalBackend: ComputeBackend {
             dispatch(enc, "gaussian_pass", width: image.width, height: image.height)
         }
         return Image2D(width: image.width, height: image.height, pixels: floats(c, count: image.count))
+    }
+
+    /// One entry of the interpolation table of an axis, with the layout of `AxisEntry` in the kernels.
+    struct AxisEntry {
+        var i0: Int32; var i1: Int32; var valid: Int32; var pad: Int32
+        var w0: SIMD2<Float>; var w1: SIMD2<Float>
+    }
+
+    /// Split a float64 into the pair of floats that the kernels calculate with.
+    static func split(_ d: Double) -> SIMD2<Float> {
+        let hi = Float(d)
+        return SIMD2<Float>(hi, Float(d - Double(hi)))
+    }
+
+    /// Return the interpolation table of one axis, computed in float64 as scipy does.
+    static func axisTable(count n: Int, shift: Double) -> [AxisEntry] {
+        (0..<n).map { i in
+            let c = Double(i) - shift
+            if c < 0 || c > Double(n - 1) {
+                return AxisEntry(i0: 0, i1: 0, valid: 0, pad: 0, w0: .zero, w1: .zero)
+            }
+            let i0 = Int(c.rounded(.down))
+            let t = c - Double(i0)
+            return AxisEntry(i0: Int32(i0), i1: Int32(min(i0 + 1, n - 1)), valid: 1, pad: 0,
+                             w0: split(1.0 - t), w1: split(t))
+        }
+    }
+
+    /// Shift every plane on the GPU in one pass. The result is the same as `Shift.apply` in every pixel.
+    public func shift(_ frame: Volume, pad: Padding, dy: Double, dx: Double) throws -> Volume {
+        let H = frame.y + pad.top + pad.bottom, W = frame.x + pad.left + pad.right
+        let out = Volume(c: frame.c, z: frame.z, y: H, x: W, type: .uint16)
+        guard W > 0, H > 0, frame.planeCount > 0 else { return out }
+        let src = try wrap(frame.storage)
+        let dst = try wrap(out.storage)
+        struct P {
+            var outW: UInt32; var outH: UInt32; var srcW: UInt32; var srcH: UInt32
+            var padTop: Int32; var padLeft: Int32; var planes: UInt32
+        }
+        var p = P(outW: UInt32(W), outH: UInt32(H), srcW: UInt32(frame.x), srcH: UInt32(frame.y),
+                  padTop: Int32(pad.top), padLeft: Int32(pad.left), planes: UInt32(frame.planeCount))
+        // The weights depend only on the row or on the column, so one table for each axis is enough.
+        func table(_ entries: [AxisEntry]) throws -> MTLBuffer {
+            try entries.withUnsafeBytes { r -> MTLBuffer in
+                guard let b = device.makeBuffer(bytes: r.baseAddress!, length: r.count, options: .storageModeShared) else { throw DCError("Metal: table") }
+                return b
+            }
+        }
+        let rb = try table(MetalBackend.axisTable(count: H, shift: dy))
+        let cb = try table(MetalBackend.axisTable(count: W, shift: dx))
+        try run { enc in
+            enc.setBuffer(src, offset: 0, index: 0)
+            enc.setBuffer(dst, offset: 0, index: 1)
+            enc.setBuffer(rb, offset: 0, index: 2)
+            enc.setBuffer(cb, offset: 0, index: 3)
+            enc.setBytes(&p, length: MemoryLayout<P>.size, index: 4)
+            dispatch(enc, "shift_bilinear_\(suffix(frame.type))", width: W, height: H, depth: frame.planeCount)
+        }
+        return out
     }
 
     /// Move every plane by a rotation and a shift on the GPU. The CPU works out where each output pixel reads the

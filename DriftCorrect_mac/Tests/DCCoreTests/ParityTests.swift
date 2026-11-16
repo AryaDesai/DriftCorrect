@@ -99,8 +99,8 @@ final class ParityTests: XCTestCase {
             }
             XCTAssertEqual(r.mask.bits, Ref.bools(c["mask"]), label)
             let cen = (c["centroid"] as! [NSNumber]).map { $0.doubleValue }
-            XCTAssertEqual(r.centroid.y, cen[0], label)
-            XCTAssertEqual(r.centroid.x, cen[1], label)
+            XCTAssertEqual(r.centre.y, cen[0], label)
+            XCTAssertEqual(r.centre.x, cen[1], label)
         }
     }
 
@@ -115,6 +115,17 @@ final class ParityTests: XCTestCase {
             let r = try Detection.computeShift(frame: frame, params: params, backend: CPUBackend())
             XCTAssertEqual(r.dy, Ref.num(c["dy"]))
             XCTAssertEqual(r.dx, Ref.num(c["dx"]))
+        }
+    }
+
+    func testShiftBitExact() {
+        for c in Ref.cases("shift") {
+            let frame = Ref.volume(c["frame"])
+            let pad = (c["pad"] as! [NSNumber]).map { $0.intValue }
+            let padding = Padding(top: pad[0], bottom: pad[1], left: pad[2], right: pad[3])
+            let dy = Ref.num(c["dy"]), dx = Ref.num(c["dx"])
+            let shifted = Shift.apply(frame, pad: padding, dy: dy, dx: dx)
+            XCTAssertEqual(Ref.uint16s(shifted), Ref.load(c["subpixel"], as: UInt16.self), "shift \(dy) \(dx)")
         }
     }
 

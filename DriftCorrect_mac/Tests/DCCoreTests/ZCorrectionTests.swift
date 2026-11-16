@@ -352,7 +352,9 @@ final class ZCorrectionTests: XCTestCase {
         }
     }
 
-    func testMaskMetrics() {
+    func testMaskCentres() throws {
+        // The median is the middle value of each coordinate, and the mean of the two middle values when their
+        // number is even.
         let examples: [([(Int, Int)], Double, Double)] = [
             ([(0, 0), (0, 1), (0, 2), (1, 1), (4, 8)], 1, 0),
             ([(0, 0), (1, 1), (2, 4), (4, 8)], 2.5, 1.5)
@@ -360,14 +362,57 @@ final class ZCorrectionTests: XCTestCase {
         for (points, x, y) in examples {
             var mask = Mask2D(width: 9, height: 5)
             for (row, column) in points { mask.bits[row * mask.width + column] = true }
-            let median = Anchor.pose(of: mask, metric: .median)!
+            let median = Masking.median(of: mask)
             XCTAssertEqual(median.x, x)
             XCTAssertEqual(median.y, y)
-            let centroid = Anchor.pose(of: mask)!
-            XCTAssertEqual(centroid.x, Double(points.reduce(0) { $0 + $1.1 }) / Double(points.count))
-            XCTAssertEqual(centroid.y, Double(points.reduce(0) { $0 + $1.0 }) / Double(points.count))
         }
-        XCTAssertNil(Anchor.pose(of: Mask2D(width: 9, height: 5), metric: .median))
+        // A body with a thin arm to one side. The arm pulls the centroid toward it and leaves the median in the body.
+        var body = Mask2D(width: 40, height: 9)
+        for y in 0..<9 { for x in 0..<9 { body.bits[y * 40 + x] = true } }
+        for x in 9..<40 { body.bits[4 * 40 + x] = true }
+        let centroid = Masking.largestComponent(body), median = Masking.largestComponent(body, centre: .median)
+        XCTAssertEqual(median.centre.x, 6)
+        XCTAssertEqual(median.centre.y, 4)
+        // The body holds 81 pixels with a mean column of 4, and the arm holds columns 9 to 39, which add up to 744.
+        XCTAssertEqual(centroid.centre.x, Double(81 * 4 + 744) / 112, accuracy: 1e-12)
+        XCTAssertEqual(centroid.mask.bits, median.mask.bits)
+
+        // The YAML file names the centre only when it is the median, and a file without it means the centroid.
+        var params = ThresholdParams(channel: "nuc", sigma: 8, percentile: 60)
+        XCTAssertFalse(YAMLWriter.dump(ThresholdYAML.paramsValue(params)).contains("centre"))
+        params.centre = .median
+        let text = YAMLWriter.dump(ThresholdYAML.paramsValue(params))
+        XCTAssertTrue(text.contains("centre: median"))
+        XCTAssertEqual(try ThresholdConfig.parse(YAMLReader.dict(try YAMLReader.load(text))!), params)
+    }
+
+    func testMaskCentreMethodWithMedianAndZ() throws {
+        // The scene moves in xy and in z. The mask centre method must place every timepoint by the median of its own
+        // mask, and the z correction must still find the z movement.
+        let offsets = [0, 1, 3, 3]
+        let moves = [(0, 0), (5, -4), (-7, 9), (2, 2)]
+        let tif = try writeMovie("P0_concat.ome.tif", offsets: offsets, moves: moves, stage: false)
+        let yaml = try writeYAML(for: tif)
+        try (String(contentsOf: yaml, encoding: .utf8).replacingOccurrences(of: "  percentile: 60.0", with: "  percentile: 60.0\n  centre: median"))
+            .write(to: yaml, atomically: true, encoding: .utf8)
+        let params = try ThresholdConfig.load(yaml).parameters
+        XCTAssertEqual(params.centre, .median)
+        var opts = AlignOptions(source: tif, yaml: yaml)
+        opts.xyMethod = .maskCentre
+        opts.zCorrection = ZCorrectionOptions()
+        let r = try AlignPipeline(options: opts, backend: CPUBackend(), movies: nil, context: .silent()).run()
+        XCTAssertEqual(r.zPlans[0].shift, offsets)
+        let src = try TIFFSource(url: tif)
+        for t in 0..<offsets.count {
+            let d = try Detection.computeShift(frame: try src.readFrame(t: t, p: 0), params: params, backend: CPUBackend())
+            let median = Masking.median(of: d.mask!)
+            XCTAssertEqual(r.shifts[0][t].dy, Double(Self.size) / 2 - median.y)
+            XCTAssertEqual(r.shifts[0][t].dx, Double(Self.size) / 2 - median.x)
+        }
+        // The last two timepoints show the same slices, and the scene moved by whole pixels between them. Their
+        // shifts differ by that move.
+        XCTAssertEqual(r.shifts[0][3].dy - r.shifts[0][2].dy, Double(moves[2].0 - moves[3].0), accuracy: 0.5)
+        XCTAssertEqual(r.shifts[0][3].dx - r.shifts[0][2].dx, Double(moves[2].1 - moves[3].1), accuracy: 0.5)
     }
 
     func testAnchorHoldsTheBody() {

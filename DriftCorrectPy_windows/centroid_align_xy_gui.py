@@ -28,10 +28,10 @@ NUCLEAR_NAMES = ("mcherry", "h2b", "nuc", "dapi", "hoechst")
 HELP = {
     "channel": "The matching follows the pattern of this channel. A nuclear marker works best because its pattern stays the same between timepoints.",
     "mask": "These settings need the embryo mask. Make mask opens the threshold window on this movie and starts from a threshold estimated from the image. Saving there writes a YAML file next to the movie, and this field then points to it. An existing threshold YAML file can also be selected.",
+    "method": "Image matching compares each timepoint with the one before it and finds the shift and the turn at which the two images differ least. Mask centre moves the centre of the embryo mask to the centre of the frame, as the original script did, and does not turn the image. The Mask window sets whether that centre is the centroid or the median.",
     "xy_follow": "The pixels that the matching compares. Whole frame uses every pixel that holds data. Embryo mask uses the pixels inside the mask. A box uses the cells inside the box, which is given as x, y, width, height in pixels of the first timepoint.",
-    "hold": "Image matching follows the cells. When the cells move through the body, the summed steps slowly carry the frame away and slowly turn it. With this option the selected center of the embryo mask sets where the body sits, and the slow turning stays as it was acquired. The matching still removes the jumps and the sudden turns between neighbouring timepoints.",
-    "mask_metric": "Centroid uses the mean X and Y coordinates of the mask pixels. Median uses the median of each coordinate, reducing the influence of small areas far from the body.",
-    "smoothing": "The selected center of the mask and the summed turn are averaged over about this many timepoints. A small number follows the mask closely and passes on its wobble. A large number is steadier, and the body can then glide further before the mask pulls it back.",
+    "hold": "Image matching follows the cells. When the cells move through the body, the summed steps slowly carry the frame away and slowly turn it. With this option the centre of the embryo mask sets where the body sits, and the slow turning stays as it was acquired. The matching still removes the jumps and the sudden turns between neighbouring timepoints.",
+    "smoothing": "The centre of the mask and the summed turn are averaged over about this many timepoints. A small number follows the mask closely and passes on its wobble. A large number is steadier, and the body can then glide further before the mask pulls it back.",
     "rotation": "Image matching also tries small turns between neighbouring timepoints and removes the sudden ones. With this off the matching only shifts, and the image is never turned.",
     "angle": "The matching tries turns up to this angle between two neighbouring timepoints.",
     "z_follow": "The pixels whose pattern must stay in the same slice. Whole frame uses every pixel that holds data. Embryo mask uses the pixels inside the mask. A box uses the cells inside the box, which is given as x, y, width, height in pixels of the first timepoint.",
@@ -180,17 +180,18 @@ class AlignWindow(QMainWindow):
             heading.setStyleSheet("font-weight: bold;")
 
         self.form.addRow(self.xy_heading)
+        self.method_combo = QComboBox()
+        self.method_combo.addItem("Image matching", "image")
+        self.method_combo.addItem("Mask centre", "centroid")
+        self.method_combo.currentIndexChanged.connect(self._update_visible)
+        self._advanced_row("xy", "Method:", self.method_combo, HELP["method"])
         self.xy_follow = FollowSettings()
         self.xy_follow.region_combo.currentIndexChanged.connect(self._update_visible)
-        self._advanced_row("xy", "Follow:", self.xy_follow, HELP["xy_follow"])
+        self._advanced_row("image", "Follow:", self.xy_follow, HELP["xy_follow"])
         self.hold_check = QCheckBox("Hold the body in place with the embryo mask")
         self.hold_check.setChecked(True)
         self.hold_check.toggled.connect(self._update_visible)
-        self._advanced_row("xy", "", self.hold_check, HELP["hold"])
-        self.mask_metric_combo = QComboBox()
-        self.mask_metric_combo.addItem("Centroid", "centroid")
-        self.mask_metric_combo.addItem("Median", "median")
-        self._advanced_row("hold", "Mask metric:", self.mask_metric_combo, HELP["mask_metric"])
+        self._advanced_row("image", "", self.hold_check, HELP["hold"])
         self.smoothing_spin = QDoubleSpinBox()
         self.smoothing_spin.setRange(0, 1000)
         self.smoothing_spin.setDecimals(1)
@@ -199,7 +200,7 @@ class AlignWindow(QMainWindow):
         self.rotation_check = QCheckBox("Correct rotation")
         self.rotation_check.setChecked(True)
         self.rotation_check.toggled.connect(self._update_visible)
-        self._advanced_row("xy", "", self.rotation_check, HELP["rotation"])
+        self._advanced_row("image", "", self.rotation_check, HELP["rotation"])
         self.angle_spin = QDoubleSpinBox()
         self.angle_spin.setRange(0.1, 45)
         self.angle_spin.setDecimals(1)
@@ -255,19 +256,22 @@ class AlignWindow(QMainWindow):
     def does_z(self):
         return self.mode() != "xy"
 
+    def image_method(self):
+        return self.does_xy() and self.method_combo.currentData() == "image"
+
     def needs_mask(self):
-        """The embryo mask is needed for holding the body and for following the mask."""
-        xy = self.does_xy() and (self.hold_check.isChecked() or self.xy_follow.region() == "mask")
+        """The embryo mask is needed for the mask centre method, for holding the body, and for following the mask."""
+        xy = self.does_xy() and (not self.image_method() or self.hold_check.isChecked() or self.xy_follow.region() == "mask")
         return xy or (self.does_z() and self.z_follow.region() == "mask")
 
     def _update_visible(self, *_):
-        """Show the settings that the chosen tab uses."""
+        """Show the settings that the chosen tab and method use."""
         show = self.advanced_button.isChecked()
         self.advanced_button.setText(("▾ " if show else "▸ ") + "Advanced options")
-        xy = self.does_xy()
+        image = self.image_method()
         visible = {
-            "xy": xy, "hold": xy and self.hold_check.isChecked(), "rotation": xy and self.rotation_check.isChecked(),
-            "z": self.does_z(), "output": True,
+            "xy": self.does_xy(), "image": image, "hold": image and self.hold_check.isChecked(),
+            "rotation": image and self.rotation_check.isChecked(), "z": self.does_z(), "output": True,
         }
         for group, *widgets in self.advanced:
             for widget in widgets:
@@ -366,9 +370,10 @@ class AlignWindow(QMainWindow):
         try:
             if not self.does_xy():
                 args += ["--xy_method", "none"]
+            elif not self.image_method():
+                args += ["--xy_method", "centroid"]
             else:
-                args += [*self.xy_follow.arguments("xy"), "--xy_mask_metric", self.mask_metric_combo.currentData(),
-                         "--xy_smoothing", str(self.smoothing_spin.value()),
+                args += [*self.xy_follow.arguments("xy"), "--xy_smoothing", str(self.smoothing_spin.value()),
                          "--xy_max_angle", str(self.angle_spin.value() if self.rotation_check.isChecked() else 0)]
                 if channel:
                     args += ["--xy_channel", channel]

@@ -346,9 +346,9 @@ public enum ZDrift {
             step.flag = Z > 1 ? "stack sizes differ" : "single slice"
             return step
         }
-        // Consider the offsets that leave at least 5 slices in common, or half the stack when it is thinner.
-        let minOverlap = min(5, max(1, Z / 2))
-        let limit = Z - minOverlap
+        // Try every offset at which the two stacks still share a slice. With no slice in common there is nothing
+        // to compare, so a jump of a whole stack or more cannot be measured from the images.
+        let limit = Z - 1
         let ds = Array(-limit...limit)
 
         // Coarse pass. Try every xy shift within 3 coarse pixels together with every offset.

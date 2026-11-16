@@ -47,7 +47,8 @@ public struct Rigid: Equatable, Sendable {
     public var degrees: Double { atan2(c, a) * 180 / .pi }
 }
 
-/// Where the body sits in one timepoint, which is the centroid of the embryo mask in pixels.
+/// Where the body sits in one timepoint, which is the centre of the embryo mask in pixels. The threshold YAML file
+/// says whether that centre is the centroid or the median.
 public struct BodyPose: Sendable {
     public var x: Double, y: Double
 }
@@ -58,45 +59,13 @@ public struct BodyPose: Sendable {
 /// the cells. When the cells travel through the body, that sum slowly carries the frame away and slowly turns it.
 /// The embryo mask says where the body is at every timepoint. It is rough at a single timepoint and reliable over
 /// many. The anchor therefore takes the movement between neighbouring timepoints from the image matching and the
-/// position of the body from the centroid of the mask, averaged over nearby timepoints.
+/// position of the body from the centre of the mask, averaged over nearby timepoints.
 ///
 /// The direction of the body is not taken from the mask. The long axis of a mask changes when the frame cuts off a
 /// different part of the tissue, without the body turning, and following it would turn the image for no reason.
 /// The microscope does not turn, so the direction in the acquired movie is the direction of the body. The anchor
 /// removes the sudden turns that the matching finds and leaves the slow turning as it was acquired.
 public enum Anchor {
-    /// Measure the mask center. Median uses each coordinate independently. Empty masks return nil.
-    public static func pose(of mask: Mask2D, metric: MaskMetric = .centroid) -> BodyPose? {
-        if metric == .median {
-            // Coordinate counts avoid collecting and sorting all foreground pixels.
-            var rows = [Int](repeating: 0, count: mask.height)
-            var columns = [Int](repeating: 0, count: mask.width)
-            var count = 0
-            for y in 0..<mask.height {
-                for x in 0..<mask.width where mask.bits[y * mask.width + x] {
-                    rows[y] += 1; columns[x] += 1; count += 1
-                }
-            }
-            guard count > 0 else { return nil }
-            func median(_ counts: [Int]) -> Double {
-                let lower = (count - 1) / 2, upper = count / 2
-                var cumulative = 0, lo = 0
-                for (coordinate, n) in counts.enumerated() {
-                    if cumulative <= lower && cumulative + n > lower { lo = coordinate }
-                    cumulative += n
-                    if cumulative > upper { return Double(lo + coordinate) / 2 }
-                }
-                preconditionFailure("Mask coordinate counts must equal the foreground count")
-            }
-            return BodyPose(x: median(columns), y: median(rows))
-        }
-        var n = 0.0, sx = 0.0, sy = 0.0
-        for y in 0..<mask.height {
-            for x in 0..<mask.width where mask.bits[y * mask.width + x] { n += 1; sx += Double(x); sy += Double(y) }
-        }
-        return n > 0 ? BodyPose(x: sx / n, y: sy / n) : nil
-    }
-
     /// Average `v` over nearby timepoints with a Gaussian of width `sigma` timepoints.
     static func smooth(_ v: [Double], sigma: Double) -> [Double] {
         guard sigma > 0, v.count > 1 else { return v }
@@ -130,14 +99,14 @@ public enum Anchor {
         guard let poses = poses, poses.count == steps.count, !poses.contains(where: { $0 == nil }) else { return chain }
         let body = poses.map { $0! }
 
-        // Follow the centroid of the body in the movie where the steps are added up, and average it over nearby
+        // Follow the centre of the body in the movie where the steps are added up, and average it over nearby
         // timepoints.
         let centres = zip(chain, body).map { $0.apply(x: $1.x, y: $1.y) }
         let cx = smooth(centres.map { $0.x }, sigma: smoothing), cy = smooth(centres.map { $0.y }, sigma: smoothing)
         // Take the slow part of the summed turn back out. What stays is the sudden turns, which are removed.
         let turned = unwrap(chain.map { $0.degrees }, period: 360)
         let turnBack = smooth(turned, sigma: smoothing).map { -$0 }
-        // Turn each timepoint about the averaged centroid and then move that centroid to the middle of the frame.
+        // Turn each timepoint about the averaged centre and then move that centre to the middle of the frame.
         let midX = Double(width - 1) / 2, midY = Double(height - 1) / 2
         return chain.indices.map { t in
             Rigid.shift(dx: midX - cx[t], dy: midY - cy[t])

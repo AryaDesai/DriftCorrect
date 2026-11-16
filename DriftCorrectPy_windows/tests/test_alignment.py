@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import centroid_align_xy
 import image_match
 import z_drift
-from useful_functions import save_ome_tiff
+from useful_functions import detect_embryo_xy, find_largest_mask_xy, normalize_threshold_params, save_ome_tiff
 
 SIZE, DEPTH, SLICES, BASE = 160, 44, 14, 14
 
@@ -50,12 +50,17 @@ def frame(offset, dy=0, dx=0):
     return out
 
 
-def write_movie(folder, offsets, moves):
+PARAMS = {"channel": "nuc", "channel_index": 0, "sigma": 8, "percentile": 60.0}
+
+
+def write_movie(folder, offsets, moves, centre="centroid"):
     tif = folder / "P0_concat.ome.tif"
     data = np.stack([frame(o, *m) for o, m in zip(offsets, moves)])
     save_ome_tiff(tif, data, ["nuc"], SimpleNamespace(x=0.43, y=0.43, z=2.0), 240)
     yaml = folder / "P0_nuc_threshold.yaml"
-    yaml.write_text(f"parameters:\n  channel: nuc\n  channel_index: 0\n  sigma: 8\n  percentile: 60.0\nsource:\n  file: {tif}\n")
+    # The Mask tool writes the centre only when it is the median.
+    line = "  centre: median\n" if centre == "median" else ""
+    yaml.write_text(f"parameters:\n  channel: nuc\n  channel_index: 0\n  sigma: 8\n  percentile: 60.0\n{line}source:\n  file: {tif}\n")
     return yaml
 
 
@@ -159,12 +164,12 @@ def test_image_matching_with_z_correction(tmp_path):
             assert compared > 10_000 and difference < 0.02
 
 
-@pytest.mark.parametrize("metric", ["centroid", "median"])
-def test_image_matching_holds_the_body(tmp_path, metric):
+@pytest.mark.parametrize("centre", ["centroid", "median"])
+def test_image_matching_holds_the_body(tmp_path, centre):
     # The scene and its mask move together, so holding the body must put the scene in the same place at every
     # timepoint.
     moves = [(0, 0), (4, -3), (9, 2), (-12, 15), (-10, 14), (3, 3)]
-    out, _ = run(write_movie(tmp_path, [0] * 6, moves), "--xy_mask_metric", metric)
+    out, _ = run(write_movie(tmp_path, [0] * 6, moves, centre))
     first = out[0, 0, 6].astype(float)
     for t in range(1, len(moves)):
         plane = out[t, 0, 6].astype(float)
@@ -207,14 +212,51 @@ def test_drop_compares_with_the_last_kept_timepoint(tmp_path):
     assert out.shape[0] == 4
 
 
-@pytest.mark.parametrize("points, expected", [
-    ([(0, 0), (0, 1), (0, 2), (1, 1), (4, 8)], (1.0, 0.0)),
-    ([(0, 0), (1, 1), (2, 4), (4, 8)], (2.5, 1.5)),
-])
-def test_mask_metric(points, expected):
-    mask = np.zeros((5, 9), dtype=bool)
-    for y, x in points:
-        mask[y, x] = True
-    assert image_match.pose(mask, "median") == expected
-    assert np.allclose(image_match.pose(mask), np.array(points).mean(axis=0)[::-1])
-    assert image_match.pose(np.zeros_like(mask), "median") is None
+def test_mask_centres():
+    # A body with a thin arm to one side. The arm pulls the centroid toward it and leaves the median in the body.
+    image = np.zeros((9, 40), np.float32)
+    image[:, :9] = 1
+    image[4, 9:] = 1
+    mask, centroid = find_largest_mask_xy(image, 50)
+    same, median = find_largest_mask_xy(image, 50, centre="median")
+    assert np.array_equal(mask, image > 0) and np.array_equal(same, mask)
+    # The body holds 81 pixels with a mean column of 4, and the arm holds columns 9 to 39, which add up to 744.
+    assert np.allclose(centroid, (4, (81 * 4 + 744) / 112))
+    assert list(median) == [4, 6]
+    # With an even number of pixels the median is the mean of the two middle values.
+    pair = np.zeros((3, 8), np.float32)
+    pair[1, 2:6] = 1
+    assert list(find_largest_mask_xy(pair, 50, centre="median")[1]) == [1, 3.5]
+    # A file without the setting uses the centroid, and any other word is refused.
+    assert normalize_threshold_params(PARAMS)["centre"] == "centroid"
+    with pytest.raises(ValueError):
+        normalize_threshold_params({**PARAMS, "centre": "middle"})
+
+
+@pytest.mark.parametrize("centre", ["centroid", "median"])
+def test_centroid_method_is_the_original_shift(tmp_path, centre):
+    # The centroid method must give what the original script gave, which is scipy.ndimage.shift(order=1) of every
+    # plane by the shift that moves the centre of the mask to the frame centre, on a canvas that holds every shift.
+    offsets = [0, 1, 3, 3]
+    moves = [(0, 0), (5, -4), (-7, 9), (2, 2)]
+    out, shifts = run(write_movie(tmp_path, offsets, moves, centre), "--xy_method", "centroid", "--z_correct")
+    params = normalize_threshold_params({**PARAMS, "centre": centre})
+    frames = [frame(o, *m) for o, m in zip(offsets, moves)]
+    expected = []
+    for f in frames:
+        cy, cx = detect_embryo_xy(f, params)[1]
+        expected.append((SIZE / 2 - cy, SIZE / 2 - cx))
+    assert np.array_equal(shifts[0], expected)
+    dys, dxs = np.array(expected).T
+    top, bottom = int(np.ceil(max(0, -dys.min()))), int(np.ceil(max(0, dys.max())))
+    left, right = int(np.ceil(max(0, -dxs.min()))), int(np.ceil(max(0, dxs.max())))
+    # The z correction finds the z movement and adds three empty slices, so input slice z of timepoint t is output
+    # slice z + offsets[t].
+    table = np.genfromtxt(tmp_path / "aligned_P0_concat" / "P0_concat_xy_z_shifts.csv", delimiter=",", names=True)
+    assert list(table["shift_slices"]) == offsets
+    assert out.shape == (4, 1, SLICES + 3, SIZE + top + bottom, SIZE + left + right)
+    for t, (f, (dy, dx)) in enumerate(zip(frames, expected)):
+        padded = np.pad(f[0].astype(np.float32), ((0, 0), (top, bottom), (left, right)))
+        moved = ndimage.shift(padded, (0, dy, dx), order=1, mode="constant", cval=0).clip(0, 65535).astype(np.uint16)
+        first = offsets[t]
+        assert np.array_equal(out[t, 0, first:first + SLICES], moved), t

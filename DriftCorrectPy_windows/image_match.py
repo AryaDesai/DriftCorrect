@@ -307,24 +307,13 @@ def region(follow, mask, to_first, width, height):
 # the cells. When the cells travel through the body, that sum slowly carries the frame away and slowly turns it.
 # The embryo mask says where the body is at every timepoint. It is rough at a single timepoint and reliable over
 # many. The anchor therefore takes the movement between neighbouring timepoints from the image matching and the
-# position of the body from the centroid of the mask, averaged over nearby timepoints.
+# position of the body from the centre of the mask, averaged over nearby timepoints. The threshold YAML file says
+# whether that centre is the centroid or the median.
 #
 # The direction of the body is not taken from the mask. The long axis of a mask changes when the frame cuts off a
 # different part of the tissue, without the body turning, and following it would turn the image for no reason. The
 # microscope does not turn, so the direction in the acquired movie is the direction of the body. The anchor removes
 # the sudden turns that the matching finds and leaves the slow turning as it was acquired.
-
-
-def pose(mask, metric="centroid"):
-    """Return the mask center (x, y), or None when the mask is empty.
-
-    Median uses the median of each coordinate independently.
-    """
-    if metric not in ("centroid", "median"):
-        raise ValueError(f"Unknown mask metric: {metric}")
-    ys, xs = np.nonzero(mask)
-    center = np.mean if metric == "centroid" else np.median
-    return (center(xs), center(ys)) if len(xs) else None
 
 
 def smooth(values, sigma):

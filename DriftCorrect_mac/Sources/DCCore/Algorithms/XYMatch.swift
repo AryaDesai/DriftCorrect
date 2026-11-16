@@ -1,10 +1,5 @@
 import Foundation
 
-/// How the embryo mask center is measured for holding the body in place.
-public enum MaskMetric: String, CaseIterable, Sendable {
-    case centroid, median
-}
-
 /// Settings of the xy alignment by image matching.
 public struct XYMatchOptions: Sendable {
     /// The channel to compare, given by index or by name. When both are nil, the threshold channel of the YAML file
@@ -15,7 +10,6 @@ public struct XYMatchOptions: Sendable {
     /// Hold the body in place with the embryo mask, as `Anchor` describes. Without it the frame can slowly travel
     /// when the cells move through the body.
     public var holdInPlace = true
-    public var maskMetric: MaskMetric = .centroid
     /// The number of timepoints over which the position of the body and the turn are averaged.
     public var smoothing = 10.0
     /// The largest turn between two neighbouring timepoints that the matching looks for, in degrees. With 0 the

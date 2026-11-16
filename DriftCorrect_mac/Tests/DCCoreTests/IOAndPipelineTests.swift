@@ -134,6 +134,29 @@ final class IOAndPipelineTests: XCTestCase {
         }
     }
 
+    func testMaskCentreMethodMatchesPython() throws {
+        // The reference holds the shifts and the output that the original `centroid_align_xy.py` gave for this movie.
+        let work = tmp.appendingPathComponent("align")
+        try FileManager.default.copyItem(at: Ref.url("align"), to: work)
+        let tif = work.appendingPathComponent("P0_concat.ome.tif")
+        for c in Ref.cases("align") {
+            let yamlName = (c["yaml"] as! String).components(separatedBy: "/").last!
+            let flags = c["flags"] as! [String]
+            var opts = AlignOptions(source: tif, yaml: work.appendingPathComponent(yamlName))
+            opts.xyMethod = .maskCentre
+            opts.enlargeCanvas = !flags.contains("--no_enlarge_canvas")
+            let r = try AlignPipeline(options: opts, backend: CPUBackend(), movies: nil, context: .silent()).run()
+            let expectedShifts = (c["shifts"] as! [[NSNumber]]).map { $0.map { $0.doubleValue } }
+            let tolerance = yamlName == "percentile.yaml" ? 0.0051 : 1e-12  // The worker logs 2 decimals.
+            for (s, e) in zip(r.shifts[0], expectedShifts) {
+                XCTAssertEqual(s.dy, e[0], accuracy: tolerance)
+                XCTAssertEqual(s.dx, e[1], accuracy: tolerance)
+            }
+            let got = try TIFFStack(url: r.tiffs[0])
+            XCTAssertEqual(try samples(got).map { UInt16($0) }, Ref.load(c["expected"], as: UInt16.self), "\(yamlName) \(flags)")
+        }
+    }
+
     func testOrderedPipelineKeepsOrder() throws {
         var seen: [Int] = []
         try orderedPipeline(count: 200, width: 8, context: nil, produce: { i -> Int in

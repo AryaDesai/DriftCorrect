@@ -28,20 +28,22 @@ public struct ThresholdConfig {
     }
 
     /// Fill in the defaults as `normalize_threshold_params` does. The defaults are the percentile method, a block
-    /// size of 64, no inversion, 3 levels and no selected levels.
+    /// size of 64, no inversion, 3 levels, no selected levels and the centroid as the centre of the mask.
     static func parse(_ d: [String: Any]) throws -> ThresholdParams {
         guard let ch = YAMLReader.int(d["channel_index"]) else { throw DCError("Threshold parameters need channel_index") }
         guard let sigma = YAMLReader.double(d["sigma"]) else { throw DCError("Threshold parameters need sigma") }
         guard let pct = YAMLReader.double(d["percentile"]) else { throw DCError("Threshold parameters need percentile") }
         var selected: [Int]?
         if let list = YAMLReader.array(d["selected_levels"]) { selected = list.compactMap { YAMLReader.int($0) } }
+        let name = YAMLReader.string(d["centre"]) ?? MaskCentre.centroid.rawValue
+        guard let centre = MaskCentre(rawValue: name) else { throw DCError("The centre in the threshold parameters must be centroid or median, and it is \(name)") }
         return ThresholdParams(channel: YAMLReader.string(d["channel"]) ?? "",
                                channelIndex: ch, sigma: sigma, percentile: pct,
                                method: YAMLReader.string(d["method"]) ?? "percentile",
                                blockSize: YAMLReader.int(d["block_size"]) ?? 64,
                                invert: YAMLReader.bool(d["invert"]) ?? false,
                                levels: YAMLReader.int(d["levels"]) ?? 3,
-                               selectedLevels: selected)
+                               selectedLevels: selected, centre: centre)
     }
 
     /// Return the parameters for timepoint `t`, as `get_threshold_params_for_timepoint(cfg, t)` does.
@@ -70,6 +72,9 @@ public enum ThresholdYAML {
             items.append(("levels", .int(p.levels)))
             items.append(("selected_levels", .seq((p.selectedLevels ?? []).map { .int($0) })))
         }
+        // The centre is written only when it is the median. A file without it means the centroid, so files from
+        // before this setting existed keep their meaning and a file that uses the centroid is written as before.
+        if p.centre == .median { items.append(("centre", .str(p.centre.rawValue))) }
         return .map(items)
     }
 

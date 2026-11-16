@@ -155,8 +155,9 @@ def match(a, b):
     if z <= 1 or a.planes.shape != b.planes.shape or a.planes.shape[1] == 0 or a.planes.shape[2] == 0:
         step.flag = "stack sizes differ" if z > 1 else "single slice"
         return step
-    # Consider the offsets that leave at least 5 slices in common, or half the stack when it is thinner.
-    limit = z - min(5, max(1, z // 2))
+    # Try every offset at which the two stacks still share a slice. With no slice in common there is nothing to
+    # compare, so a jump of a whole stack or more cannot be measured from the images.
+    limit = z - 1
     ds = list(range(-limit, limit + 1))
     # Coarse pass. Try every xy shift within 3 coarse pixels together with every offset.
     sy = sx = 0

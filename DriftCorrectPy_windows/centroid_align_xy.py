@@ -2,9 +2,12 @@
 
 It writes one OME-TIFF and one aligned and one unaligned MP4 for each channel.
 
-The xy alignment matches the image of each timepoint with the timepoint before it, by shift and by rotation, and
-holds the body in place with the embryo mask. image_match.py describes it. The embryo mask comes from a threshold
-YAML file of the Mask tool (find_threshold.py), and every setting of that file is used.
+There are two xy methods. The image method matches the image of each timepoint with the timepoint before it, by
+shift and by rotation, and holds the body in place with the embryo mask. image_match.py describes it. The centroid
+method is the method of the original script. It shifts each timepoint so that the centre of the embryo mask sits at
+the frame centre, and it does not turn the image. The embryo mask comes from a threshold YAML file of the Mask tool
+(find_threshold.py), and every setting of that file is used. That file also says whether the centre of the mask is
+its centroid or its median.
 
 With --z_correct, z correction runs after the xy alignment and moves whole slices. z_drift.py describes it.
 
@@ -29,7 +32,7 @@ import image_match
 import z_drift
 from backend import get_backend
 from useful_functions import (
-    ChannelMovies, FrameSource, detect_embryo_xy, get_threshold_params_for_timepoint, load_threshold_yaml, log,
+    ChannelMovies, FrameSource, covering_pad, detect_embryo_xy, get_threshold_params_for_timepoint, load_threshold_yaml, log,
     ome_metadata, ordered_map, physical_memory, pipeline_width, progress, save_ome_tiff, shift_line, stem_without_ome,
 )
 
@@ -37,8 +40,8 @@ from useful_functions import (
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Align embryo movies in xy, with optional z correction.")
     parser.add_argument("movie", help="The OME-TIFF or ND2 movie to align.")
-    parser.add_argument("--yaml", help="Threshold YAML from the Mask tool. It is needed to hold the body in place and "
-                                       "to follow the embryo mask.")
+    parser.add_argument("--yaml", help="Threshold YAML from the Mask tool. It is needed for the centroid method, to hold "
+                                       "the body in place and to follow the embryo mask.")
     parser.add_argument("--fps", type=float, default=2, help="Frames per second of the movies (default: 2)")
     parser.add_argument("--no_enlarge_canvas", action="store_true",
                         help="Keep the original canvas (edge data may be clipped).")
@@ -47,9 +50,11 @@ def parse_args(argv=None):
     parser.add_argument("--no_movies", action="store_true", help="Do not write MP4 movies.")
     parser.add_argument("--cpu", action="store_true", help="Use NumPy/SciPy even when CUDA is available.")
 
-    parser.add_argument("--xy_method", choices=("image", "none"), default="image",
-                        help="image matches the image of each timepoint with the timepoint before it (default). none "
-                             "leaves xy as it is, for z correction alone.")
+    parser.add_argument("--xy_method", choices=("image", "centroid", "none"), default="image",
+                        help="image matches the image of each timepoint with the timepoint before it (default). "
+                             "centroid moves the centre of the embryo mask to the centre of the frame, as the original "
+                             "script did, and uses none of the other xy options. none leaves xy as it is, for z "
+                             "correction alone.")
     parser.add_argument("--xy_channel", help="The channel that image matching compares, given as a name or as an index "
                                              "that starts at 0. A nuclear marker is the best choice. The default is the "
                                              "threshold channel of the YAML file.")
@@ -60,9 +65,6 @@ def parse_args(argv=None):
     parser.add_argument("--xy_no_hold", action="store_true",
                         help="Do not hold the body in place with the embryo mask. The frame can then slowly travel "
                              "when the cells move through the body.")
-    parser.add_argument("--xy_mask_metric", choices=("centroid", "median"), default="centroid",
-                        help="The mask center used to hold the body in place (default: centroid). Median uses the "
-                             "median X and Y coordinates of the mask pixels.")
     parser.add_argument("--xy_smoothing", type=float, default=10.0,
                         help="The number of timepoints over which the position of the body and the turn are averaged "
                              "(default: 10).")
@@ -174,16 +176,21 @@ def align(args):
     xy_follow = follow_setting(args.xy_region, args.xy_box, "XY", X, Y) if image else "whole"
     z_channel = resolve_channel(args.z_channel, names, C, threshold_channel, "Z") if args.z_correct else 0
     z_follow = follow_setting(args.z_region, args.z_box, "Z", X, Y) if args.z_correct else "whole"
-    # The embryo mask is needed to hold the body in place, and for matching that follows the mask.
-    needs_mask = hold or xy_follow == "mask" or z_follow == "mask"
+    # The embryo mask is needed for the centroid method, to hold the body in place, and for matching that follows the
+    # mask.
+    centroid_method = args.xy_method == "centroid"
+    needs_mask = centroid_method or hold or xy_follow == "mask" or z_follow == "mask"
     if needs_mask and cfg is None:
         raise ValueError("These settings need an embryo mask, and no threshold YAML file was given.")
+    centre = top["centre"] if cfg is not None else ""
     if image:
         log(f"  XY: image matching of {channel_name(xy_channel)} (index {xy_channel}), following {describe_follow(xy_follow)}")
-        log(f"      The {args.xy_mask_metric} of the embryo mask holds the body in place, averaged over {args.xy_smoothing:g} timepoints." if hold
+        log(f"      The {centre} of the embryo mask holds the body in place, averaged over {args.xy_smoothing:g} timepoints." if hold
             else "      The body is not held in place.")
         # The matching runs on the GPU when the backend does.
         xp, nd = image_match.modules(backend.is_gpu)
+    elif centroid_method:
+        log(f"  XY: the {centre} of the embryo mask is moved to the centre of the frame")
     else:
         log("  XY: left as it is")
     if args.z_correct:
@@ -208,6 +215,8 @@ def align(args):
     def params_at(t):
         return get_threshold_params_for_timepoint(cfg, t)
 
+    # The shift of each kept timepoint. The centroid method measures it in pass 1, and image matching fills it in from
+    # the transforms after pass 1.
     shifts = [[] for _ in range(P)]
     # With image matching, the step that moves each kept timepoint onto the kept one before it, and the pose of the
     # body.
@@ -230,15 +239,15 @@ def align(args):
 
             def pass1(t, p=p, unaligned=unaligned):
                 frame = source.read_frame(t, p)
-                mask = detect_embryo_xy(frame, params_at(t), backend)[0] if needs_mask else None
+                mask, centre = detect_embryo_xy(frame, params_at(t), backend) if needs_mask else (None, None)
                 projections = backend.max_project_all(frame) if unaligned or image else None
                 gray = ChannelMovies.gray_frames(projections) if unaligned else None
                 if cache is not None:
                     cache[(p, t)] = frame
-                return frame, mask, gray, projections[xy_channel] if image else None
+                return frame, mask, centre, gray, projections[xy_channel] if image else None
 
             try:
-                for t, (frame, mask, gray, projection) in enumerate(ordered_map(pass1, T, width)):
+                for t, (frame, mask, centre, gray, projection) in enumerate(ordered_map(pass1, T, width)):
                     # The xy movement of this timepoint. `step` moves it onto the last kept timepoint.
                     step = np.eye(3)
                     if image:
@@ -252,6 +261,15 @@ def align(args):
                                 + "  mismatch " + (f"{cost:.3f}" if np.isfinite(cost) else "--"))
                         if not cost <= image_match.WEAK_COST:
                             line += "  [weak match]"
+                    elif centroid_method:
+                        # The shift that moves the centre of the mask to the centre of the frame.
+                        now = (Y / 2 - centre[0], X / 2 - centre[1])
+                        # The z comparison moves this timepoint onto the last kept one. With this method that move
+                        # is the difference of the two shifts in whole pixels.
+                        if shifts[p]:
+                            last = shifts[p][-1]
+                            step = image_match.shift(round(now[1]) - round(last[1]), round(now[0]) - round(last[0]))
+                        line = shift_line(*now)
                     else:
                         line = ""
                     on_first = to_first @ step
@@ -269,7 +287,10 @@ def align(args):
                         if image:
                             previous = (current, mask)
                             steps[p].append(step)
-                            poses[p].append(image_match.pose(mask, args.xy_mask_metric) if hold and mask is not None else None)
+                            # The pose is the centre of the mask as (x, y). An empty mask has no centre.
+                            poses[p].append((centre[1], centre[0]) if hold and mask is not None and mask.any() else None)
+                        elif centroid_method:
+                            shifts[p].append(now)
                         else:
                             shifts[p].append((0.0, 0.0))
                         if unaligned:
@@ -305,6 +326,8 @@ def align(args):
             log(f"  angle  min={min(angles):+.1f}  max={max(angles):+.1f} degrees")
             if not args.no_enlarge_canvas:
                 pad = image_match.covering_pad([m for row in transforms for m in row], X, Y)
+        elif centroid_method and not args.no_enlarge_canvas:
+            pad = covering_pad(dys, dxs)
         log(f"\nCanvas padding:  top={pad[0]}  bottom={pad[1]}  left={pad[2]}  right={pad[3]}")
         H, W = Y + pad[0] + pad[1], X + pad[2] + pad[3]
         log(f"  Expanded canvas: Y={H}  X={W}")
@@ -334,6 +357,9 @@ def align(args):
                 # The xy shifts and transforms hold the kept timepoints only.
                 if image:
                     out = backend.warp(frame, pad, transforms[p][index])
+                elif centroid_method:
+                    dy, dx = shifts[p][index]
+                    out = backend.shift(frame, pad, dy, dx)
                 else:
                     # Without an xy correction the pixel values and the sample type stay as they are.
                     out = np.asarray(frame)
@@ -359,7 +385,7 @@ def align(args):
                 metadata["Plane"] = {"DeltaT": times, "DeltaTUnit": ["s"] * len(times)}
             try:
                 save_ome_tiff(path, frames(), names, source.vox, source.period_s, shape=(len(kept), C, depth, H, W),
-                              dtype=np.uint16 if image else source.dtype, metadata=metadata,
+                              dtype=np.uint16 if image or centroid_method else source.dtype, metadata=metadata,
                               bigtiff=True if args.low_memory else None)
                 if aligned:
                     aligned.close()

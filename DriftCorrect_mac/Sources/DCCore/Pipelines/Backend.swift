@@ -16,6 +16,10 @@ public protocol ComputeBackend: AnyObject {
     /// Return the maximum over Z of every channel.
     func maxProjectAll(_ frame: Volume) throws -> [Image2D]
 
+    /// Shift every plane onto the canvas of the frame plus `pad` and convert the result to uint16, as `Shift.apply`
+    /// does. The mask centre method uses it, and its result equals the original Python scripts in every pixel.
+    func shift(_ frame: Volume, pad: Padding, dy: Double, dx: Double) throws -> Volume
+
     /// Move every plane by a rotation and a shift onto the canvas of the frame plus `pad`, as `Shift.warp` does.
     func warp(_ frame: Volume, pad: Padding, transform: Rigid) throws -> Volume
 }
@@ -48,6 +52,10 @@ public final class CPUBackend: ComputeBackend {
         }
         return out.map { $0! }
     }
+
+    public func shift(_ frame: Volume, pad: Padding, dy: Double, dx: Double) throws -> Volume {
+        Shift.apply(frame, pad: pad, dy: dy, dx: dx)
+    }
 }
 
 /// The detection of the xy centroid, which the Mask tool and the alignment share.
@@ -55,8 +63,9 @@ public enum Detection {
     public struct Result {
         public var dy: Double
         public var dx: Double
-        public var centroid: (y: Double, x: Double)
-        /// The mask that the centroid came from. Z correction can follow this mask.
+        /// The centre of the mask as (row, column), which is its centroid or its median as the settings say.
+        public var centre: (y: Double, x: Double)
+        /// The mask that the centre came from. Z correction can follow this mask.
         public var mask: Mask2D?
     }
 
@@ -69,9 +78,10 @@ public enum Detection {
         let smoothed = try backend.gaussian(projection, sigma: params.sigma)
         let r = try Masking.findLargestMask(smoothed, percentile: params.percentile, method: params.method,
                                             blockSize: params.blockSize, invert: params.invert,
-                                            levels: params.levels, selectedLevels: params.selectedLevels)
-        let (dy, dx) = Masking.shift(toCenter: r.centroid, height: frame.y, width: frame.x)
-        return Result(dy: dy, dx: dx, centroid: r.centroid, mask: r.mask)
+                                            levels: params.levels, selectedLevels: params.selectedLevels,
+                                            centre: params.centre)
+        let (dy, dx) = Masking.shift(toCenter: r.centre, height: frame.y, width: frame.x)
+        return Result(dy: dy, dx: dx, centre: r.centre, mask: r.mask)
     }
 }
 

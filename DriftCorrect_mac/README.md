@@ -32,6 +32,7 @@ The first build downloads Yams (YAML) and swift-argument-parser from GitHub.
 dc convert /path/to/nd2_folder [--output_dir DIR] [--position 0] [--parallel false] [--concat_only]
 dc align P0_concat.ome.tif --yaml P0_Venus_threshold.yaml [--fps 2] [--no_enlarge_canvas] [--low_memory]
 dc align P0_concat.ome.tif --yaml P0_Venus_threshold.yaml [--xy-channel NAME] [--xy-region whole|mask|box] [--xy-box x,y,width,height]
+dc align P0_concat.ome.tif --yaml P0_Venus_threshold.yaml --xy-method centroid
 dc align P0_concat.ome.tif --yaml P0_Venus_threshold.yaml --z-correct [--z-channel NAME] [--z-region whole|mask|box] [--z-box x,y,width,height]
 dc correct-z P0_concat_xy.ome.tif [--z-channel NAME] [--yaml P0_Venus_threshold.yaml] [--no_enlarge_stack] [--low_memory]
 dc export P0_concat_xy_z.ome.tif [--channel NAME] [--slice 9] [--compare P0_concat.ome.tif] [--fps 2] [--contrast movie|frame] [--codec hevc|h264] [--quality 65]
@@ -67,6 +68,8 @@ A match is marked `[weak match]` in the log when it is not clearly better than a
 
 ## XY alignment
 
+The **Method** under Advanced options, or `dc align --xy-method`, chooses how the xy movement is found. The two methods are image matching, which is the default, and the mask centre, which the section "Mask centre" below describes.
+
 Image matching compares each timepoint with the one before it, as the section above describes, on the maximum projection of the chosen channel. The search starts on a copy binned until its longer side is at most 128 pixels, across half the frame in each direction, so that the jump after the embryo was centred again is found. It then refines the shift and the angle on copies binned by 2 and at full resolution.
 
 The search stops at whole pixels and at steps of the angle. On the full-resolution copy, the tool then compares the mismatch one pixel to each side of the best shift and one angle step to each side of the best angle. A parabola through the three values places the shift and the angle between those steps. An angle of 0 is left alone, so that a movie without turns is not turned.
@@ -83,6 +86,14 @@ The direction of the body is not taken from the mask. The long axis of a mask ch
 
 The output is written with one move for each timepoint, which is a rotation and a shift with interpolation between pixels.
 
+### Mask centre
+
+**Mask centre**, or `dc align --xy-method centroid`, is the method of the original `centroid_align_xy.py`. It moves every timepoint so that the centre of the embryo mask sits in the centre of the frame. It looks at each timepoint on its own and never compares two timepoints, so it does not turn the image and it has no other settings. The centre is the centroid or the median of the mask, as the Mask window sets it. The centre moves whenever the mask changes shape, and the movie then moves with it.
+
+The shift is applied with bilinear interpolation, as `scipy.ndimage.shift(order=1)` does. With the centroid, the output has the same value in every pixel as the output of the original script, and the unit tests check this against outputs of that script.
+
+To place the body by the mask and also remove turns, choose image matching, keep **Hold the body in place with the embryo mask** on, and set the averaging to 0.
+
 ## Z correction
 
 The tools can also correct drift along z. The correction keeps the same tissue in the same slice at every timepoint.
@@ -94,7 +105,7 @@ There are two ways to run it.
 
 ### How the drift is measured
 
-The z drift is measured by image matching. The stack of each timepoint is moved up and down against the stack before it, one slice at a time, and the mismatch is calculated over the slices that the two share. Only offsets that leave at least 5 shared slices are tried, so a jump of nearly a whole stack cannot be measured. A small search in xy at the same time makes the result tolerant of a slightly imperfect xy alignment. A parabola through the mismatch at the best offset and its two neighbours places the movement between slices.
+The z drift is measured by image matching. The stack of each timepoint is moved up and down against the stack before it, one slice at a time, and the mismatch is calculated over the slices that the two share. Every offset at which the two stacks still share a slice is tried. With no slice in common there is nothing to compare, so a jump of a whole stack or more cannot be measured from the images. A small search in xy at the same time makes the result tolerant of a slightly imperfect xy alignment. A parabola through the mismatch at the best offset and its two neighbours places the movement between slices.
 
 The stage z positions in the file do not affect the measurement. The operator moves the stage to centre the embryo again, so the stage change does not say how far the tissue moved in the image.
 
@@ -159,7 +170,6 @@ python scripts/compare_tiffs.py python_out/X.ome.tif swift_out/X.ome.tif
 | Step | Where it runs |
 |---|---|
 | Gaussian blur | Metal |
-| Z max-projection, sub-pixel and whole-pixel shift | Metal |
 | Percentile, labelling, Otsu, multi-Otsu | CPU, on all cores and several frames are processed at the same time |
 | Image matching in xy and z, and the moving of slices | CPU, on all cores |
 | HEVC movies | Media engine (VideoToolbox), encoded while frames pass through |
@@ -181,7 +191,3 @@ Sources/DriftCorrectApp/  SwiftUI app
 Tests/              parity tests against the Python outputs, Metal-vs-CPU tests
 scripts/            reference-data generator, ND2 dump, comparison and build scripts
 ```
-
-In Alignment/Advanced options /XY, **Mask metric** selects **Centroid**
-(the default, mean X and Y of the mask pixels) or **Median** (median X and Y).
-It controls the mask center used when holding the body in place.

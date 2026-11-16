@@ -68,7 +68,7 @@ final class PreviewWorker: @unchecked Sendable {
             let key = "\(r.source.url.path)|\(r.t)|\(r.p)|\(r.params.channelIndex)|\(r.params.sigma)|\(r.params.levels)"
             let result = try MaskPreview.compute(raw: raw, params: r.params, embryo: r.p, backend: Services.backend,
                                                  classCache: &classCache, cacheKey: key)
-            let rgba = MaskPreview.renderComposite(raw: raw, mask: result.mask, centroid: result.centroid,
+            let rgba = MaskPreview.renderComposite(raw: raw, mask: result.mask, centre: result.centre,
                                                    classMap: result.classMap)
             // Load the next timepoint ahead of time, because a slider drag or playback is likely to ask for it.
             r.source.prefetch(t: r.t + 1, p: r.p)
@@ -112,6 +112,8 @@ final class MaskModel: ObservableObject {
     /// The percentile in steps of half a percent. The values 20 to 199 stand for 10.0 to 99.5.
     @Published var percentileSteps = 180 { didSet { if oldValue != percentileSteps { update() } } }
     @Published var invert = false { didSet { if oldValue != invert { update() } } }
+    /// The point of the mask that the alignment uses as the position of the body. The crosshair marks it.
+    @Published var centre = MaskCentre.centroid { didSet { if oldValue != centre { update() } } }
 
     // Overrides for single timepoints
     @Published private(set) var custom: [Int: ThresholdParams] = [:]
@@ -230,7 +232,7 @@ final class MaskModel: ObservableObject {
     func currentParams() -> ThresholdParams {
         ThresholdParams(channel: channelName, channelIndex: channelIndex, sigma: Double(sigma), percentile: percentile,
                         method: method.code, blockSize: 64, invert: invert, levels: levels,
-                        selectedLevels: method == .multiotsu ? selectedLevels : nil)
+                        selectedLevels: method == .multiotsu ? selectedLevels : nil, centre: centre)
     }
 
     func applyToCurrentT() {

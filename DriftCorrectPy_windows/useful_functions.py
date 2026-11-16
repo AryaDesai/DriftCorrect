@@ -100,6 +100,12 @@ def stem_without_ome(path):
 # ── Threshold parameters (YAML) ──────────────────────────────────────────────
 
 
+# The point of the embryo mask that stands for the position of the body. The centroid is the mean row and column
+# of the mask pixels. The median is their middle row and column, which a small part of the mask that reaches far
+# from the body moves less.
+MASK_CENTRES = ("centroid", "median")
+
+
 def normalize_threshold_params(params):
     """Complete a threshold parameter dict with defaults."""
     out = dict(params)
@@ -108,6 +114,10 @@ def normalize_threshold_params(params):
     out["invert"] = out.get("invert", False)
     out["levels"] = out.get("levels", 3)
     out["selected_levels"] = out.get("selected_levels", None)
+    # The centre of the mask is its centroid in files from before the setting existed.
+    out["centre"] = out.get("centre", "centroid")
+    if out["centre"] not in MASK_CENTRES:
+        raise ValueError(f"The centre in the threshold parameters must be centroid or median, and it is {out['centre']}")
     return out
 
 
@@ -584,12 +594,13 @@ def _threshold_local_otsu(smoothed, percentile, block_size=32, interp=True):
 
 
 def find_largest_mask_xy(smoothed, percentile, method="percentile", block_size=32, invert=False,
-                         levels=3, selected_levels=None, class_map=None):
+                         levels=3, selected_levels=None, class_map=None, centre="centroid"):
     """Threshold a 2-D image; return (mask of the largest 8-connected blob, [cy, cx]).
 
     Methods: 'percentile' (default and fallback), 'multiotsu', 'global_otsu',
     'percentile_otsu_roi', 'local_otsu_interp', 'local_otsu_pixel'.
-    With no foreground the centroid is the frame centre, so the shift is zero.
+    [cy, cx] is the centre of the mask, which is its centroid or its median as `centre` says.
+    With no foreground the centre is the frame centre, so the shift is zero.
     """
     smoothed = np.asarray(smoothed, dtype=np.float32)
     if method == "multiotsu":
@@ -614,11 +625,13 @@ def find_largest_mask_xy(smoothed, percentile, method="percentile", block_size=3
     if sizes.max() == 0:
         return np.zeros(smoothed.shape, dtype=bool), np.array([smoothed.shape[0] / 2, smoothed.shape[1] / 2])
     mask = labeled == sizes.argmax()
+    if centre == "median":
+        return mask, np.median(np.argwhere(mask), axis=0)
     return mask, np.argwhere(mask).mean(axis=0)
 
 
 def detect_embryo_xy(frame, params, backend=None):
-    """Return the embryo mask of one (C, Z, Y, X) frame and its centroid [cy, cx].
+    """Return the embryo mask of one (C, Z, Y, X) frame and its centre [cy, cx].
 
     `params` is a normalized threshold parameter dict (see get_threshold_params_for_timepoint).
     """
@@ -630,11 +643,19 @@ def detect_embryo_xy(frame, params, backend=None):
     smoothed = backend.gaussian(projection, params["sigma"])
     return find_largest_mask_xy(smoothed, params["percentile"], method=params.get("method", "percentile"),
                                 block_size=params.get("block_size", 64), invert=params.get("invert", False),
-                                levels=params.get("levels", 3), selected_levels=params.get("selected_levels"))
+                                levels=params.get("levels", 3), selected_levels=params.get("selected_levels"),
+                                centre=params.get("centre", "centroid"))
 
 
 def shift_line(dy, dx):
     return f"dy={dy:+7.2f}  dx={dx:+7.2f}"
+
+
+def covering_pad(dys, dxs):
+    """(top, bottom, left, right) so that no shifted pixel leaves the canvas."""
+    dys, dxs = np.asarray(dys, dtype=np.float64), np.asarray(dxs, dtype=np.float64)
+    return (int(np.ceil(max(0, -dys.min()))), int(np.ceil(max(0, dys.max()))),
+            int(np.ceil(max(0, -dxs.min()))), int(np.ceil(max(0, dxs.max()))))
 
 
 # ── Display ──────────────────────────────────────────────────────────────────
@@ -652,7 +673,7 @@ def auto_contrast(img, percentile=99.5):
 LEVEL_COLORS = [(255, 50, 50), (50, 200, 255), (120, 255, 80), (255, 220, 40), (220, 100, 255)]
 
 
-def render_composite(img, mask, centroid, class_map=None):
+def render_composite(img, mask, centre, class_map=None):
     """Gray image + translucent overlay of the mask (alpha 100, PIL alpha_composite arithmetic) + cyan crosshair.
 
     The overlay covers exactly the final mask: red, or with a class map, each pixel in its class colour.
@@ -675,7 +696,7 @@ def render_composite(img, mask, centroid, class_map=None):
     coef2 = 255 * (1 << 7) - coef1
     tmp = color[covered] * coef1 + gray[covered][:, None].astype(np.uint32) * coef2 + (0x80 << 7)
     out[covered, :3] = ((((tmp >> 8) + tmp) >> 8) >> 7).astype(np.uint8)
-    cy, cx = int(round(float(centroid[0]))), int(round(float(centroid[1])))
+    cy, cx = int(round(float(centre[0]))), int(round(float(centre[1])))
     for y0, y1, x0, x1 in ((cy - 3, cy + 3, cx - 25, cx + 25), (cy - 25, cy + 25, cx - 3, cx + 3)):
         ya, yb, xa, xb = max(0, y0), min(h - 1, y1), max(0, x0), min(w - 1, x1)
         if ya <= yb and xa <= xb:
