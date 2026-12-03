@@ -40,3 +40,5 @@ Run the same commands again to update either version.
 
 See the [Mac guide](DriftCorrect_mac/README.md) and
 [Windows guide](DriftCorrectPy_windows/README.md) for usage details.
+
+P.S. The guides were generated automatically with Github's AI thing so fair warning. 
