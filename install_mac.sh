@@ -1,30 +1,22 @@
 #!/bin/bash
 set -euo pipefail
 
-# Ensure Apple's command-line developer tools are available for building the app.
-if ! xcode-select -p >/dev/null 2>&1; then
-    # Open Apple's interactive installer if the tools are not installed.
-    xcode-select --install
-    echo "Installing Apple command-line tools. Complete the installation dialog; setup will continue automatically."
-    # Wait until both the developer path and Swift toolchain are usable.
-    until xcode-select -p >/dev/null 2>&1 && xcrun swift --version >/dev/null 2>&1; do
-        sleep 5
-    done
-fi
-
+# Download the prebuilt app from the latest GitHub release, so no developer tools are needed.
 # Create a temporary workspace and remove it automatically when the script exits.
 INSTALL_TMP=$(mktemp -d)
 trap 'rm -rf "$INSTALL_TMP"' EXIT
-# Download the requested source branch as a ZIP archive.
-curl -fL https://github.com/AryaDesai/DriftCorrect/archive/refs/heads/z-correction.zip -o "$INSTALL_TMP/DriftCorrect.zip"
-# Extract the source archive into the temporary workspace.
+# Fetch the zipped app attached to the newest release.
+curl -fL https://github.com/AryaDesai/DriftCorrect/releases/latest/download/DriftCorrect.zip -o "$INSTALL_TMP/DriftCorrect.zip"
+# Unpack the zip, which holds DriftCorrect.app at its top level.
 ditto -xk "$INSTALL_TMP/DriftCorrect.zip" "$INSTALL_TMP"
-# Build the macOS application bundle from the extracted source.
-bash "$INSTALL_TMP/DriftCorrect-z-correction/DriftCorrect_mac/scripts/bundle_app.sh"
+
+# Install the app for the current user and open it.
 # Create the per-user Applications directory if necessary.
 mkdir -p "$HOME/Applications"
-# Copy the built application into the user's Applications folder.
-ditto "$INSTALL_TMP/DriftCorrect-z-correction/DriftCorrect_mac/build/DriftCorrect.app" "$HOME/Applications/DriftCorrect.app"
+# Remove any earlier copy so files from an old version do not linger in the new one.
+rm -rf "$HOME/Applications/DriftCorrect.app"
+# Copy the downloaded application into the user's Applications folder.
+ditto "$INSTALL_TMP/DriftCorrect.app" "$HOME/Applications/DriftCorrect.app"
 echo "Installed. Launch DriftCorrect from your Applications folder."
 # Launch the newly installed application.
 open "$HOME/Applications/DriftCorrect.app"
