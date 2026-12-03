@@ -53,6 +53,8 @@ public final class ND2File: @unchecked Sendable {
     public private(set) var attributes: Attributes
     public private(set) var loops: [Loop] = []
     public private(set) var channelNames: [String] = []
+    /// The display colour of each channel, as NIS-Elements set it. It is nil when the file stores no colours.
+    public private(set) var channelDisplays: [ChannelDisplay]?
     public private(set) var voxelSize = VoxelSize(x: 1, y: 1, z: 1)
     /// The `periodMs / 1000` of the first TimeLoop, as `load_nd2` computes it.
     public private(set) var periodSeconds: Double?
@@ -142,6 +144,15 @@ public final class ND2File: @unchecked Sendable {
         channelNames = rawPlanes.values.map { $0["sDescription"]?.string ?? "" }
         if channelNames.count < channelCount {
             channelNames += (channelNames.count..<channelCount).map { "ch\($0)" }
+        }
+        // The colour of each channel is uiColor, which holds red in the lowest byte, then green, then blue. A channel
+        // without it is gray. The brightness is set by the export, because the file does not store a display range.
+        let colours = rawPlanes.values.map { $0["uiColor"]?.int }
+        if colours.contains(where: { $0 != nil }) {
+            channelDisplays = (0..<channelCount).map { ci in
+                guard ci < colours.count, let v = colours[ci] else { return .gray }
+                return .ramp(red: UInt8(v & 255), green: UInt8(v >> 8 & 255), blue: UInt8(v >> 16 & 255))
+            }
         }
 
         // The voxel size is channels[0].volume.axesCalibration.
@@ -466,6 +477,8 @@ public final class ND2File: @unchecked Sendable {
     }
 
     public var metadata: ImageMetadata {
-        ImageMetadata.standard(channelNames: channelNames, voxel: voxelSize, period: periodSeconds)
+        var m = ImageMetadata.standard(channelNames: channelNames, voxel: voxelSize, period: periodSeconds)
+        m.channelDisplays = channelDisplays
+        return m
     }
 }

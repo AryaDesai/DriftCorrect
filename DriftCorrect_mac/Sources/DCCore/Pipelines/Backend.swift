@@ -85,10 +85,13 @@ public enum Detection {
     }
 }
 
-/// The output of a grayscale movie. `DCApple.MovieFileWriter` implements it with VideoToolbox.
+/// The output of a movie. `DCApple.MovieFileWriter` implements it with VideoToolbox.
 public protocol MovieWriter: AnyObject {
     /// Append one uint8 gray frame of `width * height` pixels, stored row by row.
     func append(gray: [UInt8]) throws
+    /// Append one uint8 colour frame of `width * height` pixels, stored row by row with red, green and blue of each
+    /// pixel next to each other.
+    func append(rgb: [UInt8]) throws
     /// Finish the file and move it to its final path.
     func finish() throws
     /// Stop and delete the partial file.

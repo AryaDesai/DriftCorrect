@@ -16,6 +16,12 @@ public struct TIFFPage: Sendable {
     public var isTiled: Bool = false
     public var description: String?
     public var imageJMetadata: [UInt8]?
+    /// The length of each part of the ImageJ metadata in tag 50839, from tag 50838.
+    public var imageJMetadataCounts: [Int] = []
+    /// The colour table of a palette image (tag 320), as all reds, then all greens, then all blues, each from 0 to 65535.
+    public var colorMap: [UInt16] = []
+    /// How the values are turned into colours (tag 262). 3 means that the colour table of tag 320 is used.
+    public var photometric: Int = 1
 
     public var sampleType: SampleType? { SampleType(bitsPerSample: bitsPerSample, sampleFormat: sampleFormat) }
     public var decodedByteCount: Int { width * height * samplesPerPixel * max(1, bitsPerSample / 8) }
@@ -126,7 +132,10 @@ public final class TIFFFile: @unchecked Sendable {
                 case 317: page.predictor = Int(ints().first ?? 1)
                 case 322, 323: page.isTiled = true
                 case 339: page.sampleFormat = Int(ints().first ?? 1)
-                case 50839: page.imageJMetadata = valueBytes.bytes
+                case 50839: page.imageJMetadata = Array(valueBytes.bytes.prefix(count))
+                case 50838: page.imageJMetadataCounts = ints().map { Int($0) }
+                case 320: page.colorMap = ints().map { UInt16(truncatingIfNeeded: $0) }
+                case 262: page.photometric = Int(ints().first ?? 1)
                 default: break
                 }
             }
@@ -169,12 +178,17 @@ public final class TIFFFile: @unchecked Sendable {
     public func readPage(_ index: Int, into destination: UnsafeMutableRawPointer) throws {
         let page = pages[index]
         guard !page.isTiled else { throw DCError("Tiled TIFF pages are not supported (\(url.lastPathComponent))") }
-        guard page.samplesPerPixel == 1 else { throw DCError("Only single-sample (grayscale) TIFF pages are supported") }
+        // A page holds one gray value per pixel, or three 8-bit values (red, green, blue) stored next to each other,
+        // which is how Fiji saves an RGB image.
+        let spp = page.samplesPerPixel
+        guard spp == 1 || (spp == 3 && page.bitsPerSample == 8 && page.planarConfig == 1) else {
+            throw DCError("Only gray TIFF pages and 8-bit RGB pages with interleaved samples are supported (\(url.lastPathComponent))")
+        }
         guard let type = page.sampleType else {
             throw DCError("Unsupported TIFF sample format: \(page.bitsPerSample)-bit, format \(page.sampleFormat)")
         }
         let bps = type.byteCount
-        let rowBytes = page.width * bps
+        let rowBytes = page.width * spp * bps
         let total = rowBytes * page.height
         guard page.stripOffsets.count == page.stripByteCounts.count, !page.stripOffsets.isEmpty else {
             throw DCError("TIFF page \(index) has no strip data")
@@ -213,10 +227,10 @@ public final class TIFFFile: @unchecked Sendable {
             }
         }
 
-        if bigEndian && bps > 1 { TIFFFile.byteSwap(destination, count: page.width * page.height, width: bps) }
+        if bigEndian && bps > 1 { TIFFFile.byteSwap(destination, count: page.width * page.height * spp, width: bps) }
 
         if page.predictor == 2 {
-            TIFFFile.undoHorizontalDifferencing(destination, width: page.width, height: page.height, type: type)
+            TIFFFile.undoHorizontalDifferencing(destination, width: page.width, height: page.height, samples: spp, type: type)
         } else if page.predictor == 3 {
             throw DCError("Floating-point predictor is not supported (\(url.lastPathComponent))")
         }
@@ -240,14 +254,18 @@ public final class TIFFFile: @unchecked Sendable {
         }
     }
 
-    static func undoHorizontalDifferencing(_ p: UnsafeMutableRawPointer, width: Int, height: Int, type: SampleType) {
+    /// Undo the horizontal differencing of a page. Each value was stored as its difference from the same sample of
+    /// the pixel to its left, so with `samples` values per pixel the value `samples` places earlier is added back.
+    static func undoHorizontalDifferencing(_ p: UnsafeMutableRawPointer, width: Int, height: Int, samples: Int,
+                                           type: SampleType) {
+        let n = width * samples
         switch type {
         case .uint8:
             let s = p.assumingMemoryBound(to: UInt8.self)
-            for y in 0..<height { let r = y * width; for x in 1..<max(1, width) { s[r + x] = s[r + x] &+ s[r + x - 1] } }
+            for y in 0..<height { let r = y * n; for x in samples..<max(samples, n) { s[r + x] = s[r + x] &+ s[r + x - samples] } }
         case .uint16:
             let s = p.assumingMemoryBound(to: UInt16.self)
-            for y in 0..<height { let r = y * width; for x in 1..<max(1, width) { s[r + x] = s[r + x] &+ s[r + x - 1] } }
+            for y in 0..<height { let r = y * n; for x in samples..<max(samples, n) { s[r + x] = s[r + x] &+ s[r + x - samples] } }
         case .float32:
             break
         }

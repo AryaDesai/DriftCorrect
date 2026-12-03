@@ -284,13 +284,17 @@ struct CorrectZ: ParsableCommand {
 
 struct Export: ParsableCommand {
     static let configuration = CommandConfiguration(
-        abstract: "Write MP4 movies of an OME-TIFF or ND2 file, one for each channel, next to the file.")
+        abstract: "Write MP4 movies of a TIFF or ND2 file, one for each channel or one composite, next to the file.",
+        discussion: "Each channel is shown in the colour and display range the file stores, from Fiji or the microscope. Channels without a range get automatic brightness. Fiji overlays such as scale bars and time stamps are drawn.")
 
     @Argument(help: "An OME-TIFF or ND2 file.")
     var movie: String
 
     @Option(help: "The channel to export, given as a name or as an index that starts at 0. Without it every channel is exported.")
     var channel: String?
+
+    @Flag(help: "Write one movie with every channel in its colour, added together as in Fiji's composite view. --channel is then not used.")
+    var composite = false
 
     @Option(help: "Show this slice, counted from 1. Without it the movie shows the maximum projection along z.")
     var slice: Int?
@@ -315,6 +319,7 @@ struct Export: ParsableCommand {
     func run() throws {
         var o = ExportOptions(source: URL(fileURLWithPath: movie))
         (o.channelIndex, o.channelName) = parseChannel(channel)
+        o.composite = composite
         o.slice = slice
         o.fps = fps
         switch contrast.lowercased() {
@@ -327,7 +332,7 @@ struct Export: ParsableCommand {
         guard quality.isFinite && quality >= 1 && quality <= 100 else { throw ValidationError("--quality must be between 1 and 100") }
         let start = Date()
         _ = try ExportPipeline.run(options: o, backend: backend.make(), movies: MovieFileFactory(codec: c, quality: quality),
-                                   context: consoleContext())
+                                   overlays: OverlayPainter(), context: consoleContext())
         print(String(format: "Finished in %.1f s", Date().timeIntervalSince(start)))
     }
 }

@@ -269,6 +269,7 @@ final class ZCorrectionTests: XCTestCase {
         final class Writer: MovieWriter {
             var count = 0
             func append(gray: [UInt8]) throws { count += 1 }
+            func append(rgb: [UInt8]) throws { count += 1 }
             func finish() throws {}
             func cancel() {}
         }
@@ -545,6 +546,7 @@ final class ZCorrectionTests: XCTestCase {
         var frames: [[UInt8]] = []
         var finished = false
         func append(gray: [UInt8]) throws { frames.append(gray) }
+        func append(rgb: [UInt8]) throws { frames.append(rgb) }
         func finish() throws { finished = true }
         func cancel() {}
     }
@@ -571,7 +573,9 @@ final class ZCorrectionTests: XCTestCase {
         let source = try TIFFSource(url: moved)
         for t in 0..<3 {
             let plane = try source.readFrame(t: t, p: 0).floatPlane(6)
-            XCTAssertEqual(recorder.movies[0].movie.frames[t], Contrast.autoContrast(plane), "t\(t)")
+            // The file has no colours, so each frame is the gray image with equal red, green and blue.
+            let gray = Contrast.autoContrast(plane)
+            XCTAssertEqual(recorder.movies[0].movie.frames[t], gray.flatMap { [$0, $0, $0] }, "t\(t)")
         }
 
         // With the brightness of the whole movie, a scene that does not change gives the same frame every time.
@@ -598,7 +602,11 @@ final class ZCorrectionTests: XCTestCase {
         recorder = Recorder()
         _ = try ExportPipeline.run(options: o, backend: CPUBackend(), movies: recorder, context: .silent())
         let first = recorder.movies[0].movie.frames[0]
-        for y in 0..<n { XCTAssertEqual(first[(y * 2 * n)..<(y * 2 * n + n)], first[(y * 2 * n + n)..<(y * 2 * n + 2 * n)]) }
+        // Each pixel holds 3 bytes, so a row of the frame is 3 * 2 * n bytes and each half is 3 * n bytes.
+        for y in 0..<n {
+            let row = 3 * y * 2 * n
+            XCTAssertEqual(first[row..<(row + 3 * n)], first[(row + 3 * n)..<(row + 6 * n)])
+        }
 
         // A slice outside the stack is refused.
         o.slice = Self.slices + 1

@@ -56,6 +56,8 @@ public enum TIFFConcat {
             let names = px.channelNames.compactMap { $0 }.filter { !$0.isEmpty }
             if !names.isEmpty { meta.channelNames = names }
         }
+        // The channel colours also come from the first file.
+        meta.channelDisplays = ref.metadata.channelDisplays
 
         // Join the stage z positions along T in the same order as the frames. They are kept only when every file
         // has them.

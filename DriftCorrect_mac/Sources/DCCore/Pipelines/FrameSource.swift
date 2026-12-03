@@ -10,12 +10,23 @@ public protocol FrameSource: AnyObject {
     var x: Int { get }
     var sampleType: SampleType { get }
     var metadata: ImageMetadata { get }
+    /// True when the file holds 8-bit RGB images, with channels 0, 1 and 2 as red, green and blue.
+    var isRGB: Bool { get }
+    /// The drawings that Fiji keeps on top of the images, such as scale bars and time stamps.
+    var overlays: [Overlay] { get }
+    /// The number of Fiji drawings of a kind that cannot be drawn, such as an image pasted onto the image.
+    var skippedOverlays: Int { get }
     /// Return the metadata of one position, with its stage z positions when the file records them.
     func metadata(position p: Int) -> ImageMetadata
     func readFrame(t: Int, p: Int) throws -> Volume
 }
 
 extension FrameSource {
+    /// Only a TIFF file can hold RGB images, so every other source is gray.
+    public var isRGB: Bool { false }
+    /// Only a TIFF file saved by Fiji holds overlays.
+    public var overlays: [Overlay] { [] }
+    public var skippedOverlays: Int { 0 }
     public var frameBytes: Int { c * z * y * x * sampleType.byteCount }
 }
 
@@ -30,12 +41,16 @@ public final class TIFFSource: FrameSource {
     public var y: Int { stack.y }
     public var x: Int { stack.x }
     public var sampleType: SampleType { stack.sampleType }
+    public var isRGB: Bool { stack.isRGB }
+    public var overlays: [Overlay] { stack.overlays }
+    public var skippedOverlays: Int { stack.skippedOverlays }
     public var metadata: ImageMetadata {
         // `save_ome_tiff` always writes µm and s units.
         var m = ImageMetadata.standard(channelNames: stack.metadata.channelNames, voxel: stack.metadata.voxel,
                                        period: stack.metadata.timeIncrement)
         m.stageZ = stack.metadata.stageZ
         m.stageZStep = stack.metadata.stageZStep
+        m.channelDisplays = stack.metadata.channelDisplays
         return m
     }
     public func metadata(position p: Int) -> ImageMetadata { metadata }

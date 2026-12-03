@@ -19,6 +19,9 @@ public struct ImageMetadata: Equatable, Sendable {
     public var stageZStep: Double?
     /// The original acquisition time of every timepoint, which is kept when timepoints are left out of the output.
     public var timeOffsets: [Double]?
+    /// The colour table and display range of each channel, as the microscope software or Fiji set them. It is nil
+    /// when the file stores no colours, and the channels are then shown in gray.
+    public var channelDisplays: [ChannelDisplay]?
 
     public init(channelNames: [String], physicalSizeX: Double? = nil, physicalSizeY: Double? = nil,
                 physicalSizeZ: Double? = nil, timeIncrement: Double? = nil) {
@@ -60,6 +63,8 @@ public struct OMEPixels: Equatable, Sendable {
     public var sizeX = 1, sizeY = 1, sizeZ = 1, sizeC = 1, sizeT = 1
     public var attributes: [String: String] = [:]
     public var channelNames: [String?] = []
+    /// The `Color` of each `Channel`, a signed 32-bit number holding red, green, blue and alpha from the highest byte.
+    public var channelColors: [Int?] = []
     public var firstIFD = 0
     /// The `PositionZ` of the `Plane` elements of channel 0, by timepoint. Slice 0 gives the stage position and
     /// slice 1 gives the z step.
@@ -108,6 +113,7 @@ public enum OMEXML {
                 inPixels = true
             } else if inPixels && name == "Channel" {
                 pixels?.channelNames.append(attributes["Name"])
+                pixels?.channelColors.append(attributes["Color"].flatMap { Int($0) })
             } else if inPixels && name == "TiffData" && !sawTiffData {
                 sawTiffData = true
                 pixels?.firstIFD = Int(attributes["IFD"] ?? "0") ?? 0
@@ -150,6 +156,14 @@ public enum OMEXML {
         m.physicalSizeYUnit = pixels.attributes["PhysicalSizeYUnit"] ?? "µm"
         m.physicalSizeZUnit = pixels.attributes["PhysicalSizeZUnit"] ?? "µm"
         m.timeIncrementUnit = pixels.attributes["TimeIncrementUnit"] ?? "s"
+        // A channel colour becomes a table from black to that colour. A channel without a colour is gray.
+        if pixels.channelColors.contains(where: { $0 != nil }) {
+            m.channelDisplays = pixels.channelColors.map { c in
+                guard let c = c else { return .gray }
+                let v = UInt32(truncatingIfNeeded: c)
+                return .ramp(red: UInt8(v >> 24 & 255), green: UInt8(v >> 16 & 255), blue: UInt8(v >> 8 & 255))
+            }
+        }
         // The stage positions are used only when every timepoint has one.
         let z0 = (0..<pixels.sizeT).compactMap { pixels.positionZSlice0[$0] }
         if z0.count == pixels.sizeT && pixels.sizeT > 0 {
@@ -191,7 +205,15 @@ public enum OMEXML {
         px += ">"
         for ci in 0..<c {
             let name = ci < m.channelNames.count ? " Name=\"\(escape(m.channelNames[ci]))\"" : ""
-            px += "<Channel ID=\"Channel:0:\(ci)\" SamplesPerPixel=\"1\"\(name)><LightPath/></Channel>"
+            // The colour is the last colour of the channel's table, written as OME stores it, red, green, blue and
+            // alpha from the highest byte of a signed 32-bit number.
+            var colour = ""
+            if let d = m.channelDisplays, ci < d.count {
+                let e = d[ci].endColour
+                let v = UInt32(e.red) << 24 | UInt32(e.green) << 16 | UInt32(e.blue) << 8 | 255
+                colour = " Color=\"\(Int32(bitPattern: v))\""
+            }
+            px += "<Channel ID=\"Channel:0:\(ci)\" SamplesPerPixel=\"1\"\(name)\(colour)><LightPath/></Channel>"
         }
         px += "<TiffData IFD=\"0\" PlaneCount=\"\(t * c * z)\"/>"
         // Write the stage z position of every slice of channel 0 as the `PositionZ` of a `Plane` element, when the

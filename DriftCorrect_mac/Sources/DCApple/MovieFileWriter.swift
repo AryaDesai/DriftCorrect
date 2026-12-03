@@ -6,7 +6,7 @@ import Foundation
 import VideoToolbox
 import DCCore
 
-/// This writer encodes gray frames with Apple VideoToolbox and saves them as HEVC or H.264 in an MP4 file.
+/// This writer encodes gray or colour frames with Apple VideoToolbox and saves them as HEVC or H.264 in an MP4 file.
 ///
 /// The quality runs from 1 to 100, and 65 is the default. VideoToolbox takes it as a fraction from 0 to 1. The chroma format is 4:2:0 and fast start is on. Frames
 /// are padded with black to an even width and height. The file is written under a temporary name and moved into
@@ -61,6 +61,11 @@ public final class MovieFileWriter: MovieWriter {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel,
                              value: codec == .hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
+        // The file says that its colours follow BT.709, the standard for HD video, so that players turn them back
+        // into the same RGB. Gray frames look the same under any standard.
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
         VTCompressionSessionPrepareToEncodeFrames(session)
     }
 
@@ -77,13 +82,8 @@ public final class MovieFileWriter: MovieWriter {
     }
 
     public func append(gray: [UInt8]) throws {
-        guard let session = session else { throw DCError("Movie writer is closed") }
         guard gray.count == width * height else { throw DCError("Movie frame has the wrong size") }
-        guard let pool = VTCompressionSessionGetPixelBufferPool(session) else { throw DCError("No pixel buffer pool") }
-        var pbOut: CVPixelBuffer?
-        guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pbOut) == kCVReturnSuccess, let pb = pbOut else {
-            throw DCError("Cannot allocate a video frame")
-        }
+        let pb = try makeBuffer()
         CVPixelBufferLockBaseAddress(pb, [])
         let yBase = CVPixelBufferGetBaseAddressOfPlane(pb, 0)!.assumingMemoryBound(to: UInt8.self)
         let yStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
@@ -104,7 +104,68 @@ public final class MovieFileWriter: MovieWriter {
             for y in 0..<(encodedHeight / 2) { memset(cBase + y * cStride, 128, encodedWidth) }
         }
         CVPixelBufferUnlockBaseAddress(pb, [])
+        try encode(pb)
+    }
 
+    /// Append a colour frame. Each pixel is turned into a brightness Y and two colour differences Cb and Cr by the
+    /// BT.709 standard, in the limited range that video uses. The Y weights add up to 220, the same scale as the gray
+    /// frames, so a gray pixel gets the same Y in both. The colour differences are stored once for each 2 x 2 block
+    /// of pixels, from the average colour of the pixels of the block that lie inside the image.
+    public func append(rgb: [UInt8]) throws {
+        guard rgb.count == width * height * 3 else { throw DCError("Movie frame has the wrong size") }
+        let pb = try makeBuffer()
+        CVPixelBufferLockBaseAddress(pb, [])
+        let yBase = CVPixelBufferGetBaseAddressOfPlane(pb, 0)!.assumingMemoryBound(to: UInt8.self)
+        let yStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
+        let cBase = CVPixelBufferGetBaseAddressOfPlane(pb, 1)!.assumingMemoryBound(to: UInt8.self)
+        let cStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1)
+        rgb.withUnsafeBufferPointer { c in
+            // Fill the brightness of every pixel. The padding row and column are black, which is Y = 16.
+            for y in 0..<encodedHeight {
+                let row = yBase + y * yStride
+                guard y < height else { memset(row, 16, encodedWidth); continue }
+                let src = c.baseAddress! + y * width * 3
+                for x in 0..<width {
+                    let r = Int(src[3 * x]), g = Int(src[3 * x + 1]), b = Int(src[3 * x + 2])
+                    row[x] = UInt8(16 + ((47 * r + 157 * g + 16 * b + 128) >> 8))
+                }
+                if encodedWidth > width { row[width] = 16 }
+            }
+            // Fill the colour differences of every 2 x 2 block. The plane stores Cb and Cr next to each other.
+            for by in 0..<(encodedHeight / 2) {
+                let row = cBase + by * cStride
+                for bx in 0..<(encodedWidth / 2) {
+                    var r = 0, g = 0, b = 0, n = 0
+                    for y in (2 * by)..<min(2 * by + 2, height) {
+                        for x in (2 * bx)..<min(2 * bx + 2, width) {
+                            let i = (y * width + x) * 3
+                            r += Int(c[i]); g += Int(c[i + 1]); b += Int(c[i + 2]); n += 1
+                        }
+                    }
+                    if n > 0 { r /= n; g /= n; b /= n }
+                    row[2 * bx] = UInt8(128 + ((-26 * r - 86 * g + 112 * b + 128) >> 8))
+                    row[2 * bx + 1] = UInt8(128 + ((112 * r - 102 * g - 10 * b + 128) >> 8))
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pb, [])
+        try encode(pb)
+    }
+
+    /// Return an empty video frame from the pool of the encoder.
+    private func makeBuffer() throws -> CVPixelBuffer {
+        guard let session = session else { throw DCError("Movie writer is closed") }
+        guard let pool = VTCompressionSessionGetPixelBufferPool(session) else { throw DCError("No pixel buffer pool") }
+        var pbOut: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pbOut) == kCVReturnSuccess, let pb = pbOut else {
+            throw DCError("Cannot allocate a video frame")
+        }
+        return pb
+    }
+
+    /// Send a filled video frame to the encoder as the next frame of the movie.
+    private func encode(_ pb: CVPixelBuffer) throws {
+        guard let session = session else { throw DCError("Movie writer is closed") }
         let pts = time(frameIndex)
         let duration = CMTimeSubtract(time(frameIndex + 1), pts)
         frameIndex += 1
