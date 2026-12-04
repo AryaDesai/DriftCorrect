@@ -32,8 +32,8 @@ import image_match
 import z_drift
 from backend import get_backend
 from useful_functions import (
-    ChannelMovies, FrameSource, covering_pad, detect_embryo_xy, get_threshold_params_for_timepoint, load_threshold_yaml, log,
-    ome_metadata, ordered_map, physical_memory, pipeline_width, progress, save_ome_tiff, shift_line, stem_without_ome,
+    ChannelMovies, FrameSource, content_box, covering_pad, detect_embryo_xy, get_threshold_params_for_timepoint, load_threshold_yaml, log,
+    ome_metadata, ordered_map, physical_memory, pipeline_width, plane_times, progress, save_ome_tiff, shift_line, stem_without_ome,
 )
 
 
@@ -222,6 +222,9 @@ def align(args):
     # body.
     steps = [[] for _ in range(P)]
     poses = [[] for _ in range(P)]
+    # The pixels above 0 of each kept timepoint, as the box that holds them. The output keeps only the part of the
+    # canvas that they reach.
+    boxes = [[] for _ in range(P)]
     trackers = []
     written = []
     try:
@@ -244,10 +247,10 @@ def align(args):
                 gray = ChannelMovies.gray_frames(projections) if unaligned else None
                 if cache is not None:
                     cache[(p, t)] = frame
-                return frame, mask, centre, gray, projections[xy_channel] if image else None
+                return frame, content_box(frame), mask, centre, gray, projections[xy_channel] if image else None
 
             try:
-                for t, (frame, mask, centre, gray, projection) in enumerate(ordered_map(pass1, T, width)):
+                for t, (frame, box, mask, centre, gray, projection) in enumerate(ordered_map(pass1, T, width)):
                     # The xy movement of this timepoint. `step` moves it onto the last kept timepoint.
                     step = np.eye(3)
                     if image:
@@ -284,6 +287,7 @@ def align(args):
                     # A dropped timepoint is not stored, so the next timepoint is matched to the last kept one.
                     if keep:
                         to_first = on_first
+                        boxes[p].append(box)
                         if image:
                             previous = (current, mask)
                             steps[p].append(step)
@@ -331,6 +335,18 @@ def align(args):
         log(f"\nCanvas padding:  top={pad[0]}  bottom={pad[1]}  left={pad[2]}  right={pad[3]}")
         H, W = Y + pad[0] + pad[1], X + pad[2] + pad[3]
         log(f"  Expanded canvas: Y={H}  X={W}")
+        # When the frames move in xy, keep only the part of the canvas that the pixels above 0 of some kept timepoint
+        # reach. The rows and columns that are 0 in every output frame are cut off. These are the black borders that
+        # an earlier alignment added and that this one moved along with the image.
+        crop = (0, H - 1, 0, W - 1)
+        if image or centroid_method:
+            moves = (transforms if image else
+                     [[image_match.shift(dx, dy) for dy, dx in row] for row in shifts])
+            crop = image_match.reached_box([b for row in boxes for b in row], [m for row in moves for m in row],
+                                           pad, W, H)
+        if crop != (0, H - 1, 0, W - 1):
+            H, W = crop[1] - crop[0] + 1, crop[3] - crop[2] + 1
+            log(f"  Cropped to the image: rows {crop[0]} to {crop[1]}, columns {crop[2]} to {crop[3]}, Y={H}  X={W}")
 
         # Work out the z shift of every timepoint in whole slices, for each embryo. When the canvas is not
         # enlarged, slices that leave the stack are dropped.
@@ -360,6 +376,8 @@ def align(args):
                 elif centroid_method:
                     dy, dx = shifts[p][index]
                     out = backend.shift(frame, pad, dy, dx)
+                if image or centroid_method:
+                    out = np.ascontiguousarray(out[:, :, crop[0]:crop[1] + 1, crop[2]:crop[3] + 1])
                 else:
                     # Without an xy correction the pixel values and the sample type stay as they are.
                     out = np.asarray(frame)
@@ -377,16 +395,23 @@ def align(args):
                     progress(f"Pass 2: aligning (embryo {p})", index + 1, len(kept))
                     yield out
 
+            # Record the acquisition time of every timepoint that stays as the DeltaT of its planes. A file without
+            # acquisition times gets times counted from the stored time step when timepoints are left out.
+            times = source.times(p)
+            if times is not None:
+                times = [times[t] for t in kept]
+            elif correction is not None and len(kept) != T and source.period_s is not None:
+                times = [int(t) * source.period_s for t in kept]
             metadata = None
-            if correction is not None and len(kept) != T and source.period_s is not None:
-                # Record the original acquisition time of every plane, because timepoints were left out.
-                metadata = ome_metadata(names, source.vox, source.period_s)
-                times = [int(t) * source.period_s for t in kept for _ in range(C * depth)]
-                metadata["Plane"] = {"DeltaT": times, "DeltaTUnit": ["s"] * len(times)}
+            if times is not None:
+                metadata = ome_metadata(names, source.vox, source.period_s, source.displays, source.excitations,
+                                        source.emissions)
+                metadata["Plane"] = plane_times(times, C * depth)
             try:
                 save_ome_tiff(path, frames(), names, source.vox, source.period_s, shape=(len(kept), C, depth, H, W),
                               dtype=np.uint16 if image or centroid_method else source.dtype, metadata=metadata,
-                              bigtiff=True if args.low_memory else None)
+                              bigtiff=True if args.low_memory else None, displays=source.displays,
+                              excitations=source.excitations, emissions=source.emissions)
                 if aligned:
                     aligned.close()
             except BaseException:

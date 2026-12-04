@@ -145,7 +145,11 @@ public enum ZReport {
             out.stageZ = zip(z, plan.shift).map { $0 - Double($1 + plan.padLow) * step }
         }
         if let stage = out.stageZ, stage.count == plan.shift.count { out.stageZ = plan.kept.map { stage[$0] } }
-        if plan.kept.count != plan.shift.count, let period = m.timeIncrement {
+        // Keep the acquisition time of every timepoint that stays. A file without acquisition times gets times
+        // counted from the stored time step when timepoints are left out.
+        if let times = m.timeOffsets, times.count == plan.shift.count {
+            out.timeOffsets = plan.kept.map { times[$0] }
+        } else if plan.kept.count != plan.shift.count, let period = m.timeIncrement {
             out.timeOffsets = plan.kept.map { Double($0) * period }
         }
         return out

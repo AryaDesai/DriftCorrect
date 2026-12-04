@@ -10,11 +10,12 @@ public protocol FrameSource: AnyObject {
     var x: Int { get }
     var sampleType: SampleType { get }
     var metadata: ImageMetadata { get }
-    /// True when the file holds 8-bit RGB images, with channels 0, 1 and 2 as red, green and blue.
+    /// True when the file holds colour (RGB) images with one byte for each colour. Channels 0, 1 and 2 are then red,
+    /// green and blue.
     var isRGB: Bool { get }
     /// The drawings that Fiji keeps on top of the images, such as scale bars and time stamps.
     var overlays: [Overlay] { get }
-    /// The number of Fiji drawings of a kind that cannot be drawn, such as an image pasted onto the image.
+    /// The number of drawings that Fiji saved and that are left out, such as pictures pasted onto the image.
     var skippedOverlays: Int { get }
     /// Return the metadata of one position, with its stage z positions when the file records them.
     func metadata(position p: Int) -> ImageMetadata
@@ -22,7 +23,7 @@ public protocol FrameSource: AnyObject {
 }
 
 extension FrameSource {
-    /// Only a TIFF file can hold RGB images, so every other source is gray.
+    /// Only a TIFF file can hold RGB images. Every other source holds gray images.
     public var isRGB: Bool { false }
     /// Only a TIFF file saved by Fiji holds overlays.
     public var overlays: [Overlay] { [] }
@@ -45,11 +46,17 @@ public final class TIFFSource: FrameSource {
     public var overlays: [Overlay] { stack.overlays }
     public var skippedOverlays: Int { stack.skippedOverlays }
     public var metadata: ImageMetadata {
-        // `save_ome_tiff` always writes µm and s units.
-        var m = ImageMetadata.standard(channelNames: stack.metadata.channelNames, voxel: stack.metadata.voxel,
-                                       period: stack.metadata.timeIncrement)
+        // The reader has turned every size into micrometres and the time step into seconds, the units that
+        // `save_ome_tiff` writes. A size or time step that the file does not store stays unknown, and the output then
+        // leaves it out instead of claiming a value.
+        var m = ImageMetadata(channelNames: stack.metadata.channelNames,
+                              physicalSizeX: stack.metadata.physicalSizeX, physicalSizeY: stack.metadata.physicalSizeY,
+                              physicalSizeZ: stack.metadata.physicalSizeZ, timeIncrement: stack.metadata.timeIncrement)
         m.stageZ = stack.metadata.stageZ
         m.stageZStep = stack.metadata.stageZStep
+        m.timeOffsets = stack.metadata.timeOffsets
+        m.excitationWavelengths = stack.metadata.excitationWavelengths
+        m.emissionWavelengths = stack.metadata.emissionWavelengths
         m.channelDisplays = stack.metadata.channelDisplays
         return m
     }

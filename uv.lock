@@ -218,6 +218,7 @@ dependencies = [
     { name = "numpy" },
     { name = "pyqt6" },
     { name = "pyyaml" },
+    { name = "roifile" },
     { name = "scipy" },
     { name = "tifffile" },
 ]
@@ -240,6 +241,7 @@ requires-dist = [
     { name = "numpy", specifier = ">=1.26" },
     { name = "pyqt6", specifier = ">=6.6" },
     { name = "pyyaml", specifier = ">=6.0" },
+    { name = "roifile", specifier = ">=2026.11.6" },
     { name = "scipy", specifier = ">=1.11" },
     { name = "tifffile", specifier = ">=2024.1.30" },
 ]
@@ -788,6 +790,18 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/62/80/b8952048ae1772d33b95dbf7d7107cf364c037cc229a2690fc8fa9ee8e48/resource_backed_dask_array-0.1.0.tar.gz", hash = "sha256:8fabcccf5c7e29059b5badd6786dd7675a258a203c58babf10077d9c90ada54f", size = 10300, upload-time = "2022-02-18T02:10:06.981Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/0d/b5/852f619e53fa7fb70d8915fcae66632df3958cac7e926c4ac38458958674/resource_backed_dask_array-0.1.0-py2.py3-none-any.whl", hash = "sha256:ec457fa72d81f0340a67ea6557a5a5919323a11cccc978a950df29fa69fe5679", size = 8044, upload-time = "2022-02-18T02:10:05.559Z" },
+]
+
+[[package]]
+name = "roifile"
+version = "2026.11.6"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/76/7f/0a1d0768be7a686a7e83648b2bf36d91d33d7910965d3680eaddfc76678b/roifile-2026.11.6.tar.gz", hash = "sha256:ec82880c154ba1548c83b5bbc52db63ca94fcf73d4b601e5aea2e0ec5f1b3208", size = 31890, upload-time = "2026-11-07T00:04:11.457Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/73/60/550b745097cabe1458a844dee81ed21f9a58352ff2b96d40df30d33876c3/roifile-2026.11.6-py3-none-any.whl", hash = "sha256:50f98abfe4bdac14224262648f8a304a6f5a61cede361dfb77de5fe276167845", size = 23813, upload-time = "2026-11-07T00:04:10.218Z" },
 ]
 
 [[package]]

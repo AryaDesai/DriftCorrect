@@ -4,21 +4,28 @@ import CoreText
 import DCCore
 import Foundation
 
-/// This painter draws Fiji overlays onto colour frames with Core Graphics, the way Fiji shows them on the image.
+/// This painter draws the overlays that Fiji saved onto colour frames with Core Graphics, the way Fiji shows them over
+/// the image.
 ///
-/// Fiji draws an outline without a colour of its own in yellow, its default overlay colour. A stroke width of 0 is
-/// drawn 1 pixel wide. Fiji's logical font names SansSerif, Serif and Monospaced become Helvetica, Times and Courier,
-/// and a font that is not installed becomes Helvetica, so text can differ slightly from Fiji in shape and width.
+/// Fiji draws an outline that has no colour of its own in yellow, which is its default colour for overlays. A line
+/// width of 0 is drawn 1 pixel wide. The font names SansSerif, Serif and Monospaced of Fiji become Helvetica, Times and
+/// Courier, and a font that is not installed becomes Helvetica. Text can therefore differ slightly from Fiji in shape
+/// and width.
 public struct OverlayPainter: OverlayDrawer {
-    /// The colour Fiji uses for an overlay without a colour of its own, as alpha, red, green and blue.
+    /// The colour that Fiji uses for an overlay without a colour of its own, as alpha, red, green and blue.
     static let defaultColour: UInt32 = 0xFFFF_FF00
 
     public init() {}
 
+    /// Draw the overlays on `canvas`, a frame of `width` by `height` pixels with the red, green and blue of each pixel,
+    /// and change it in place. An empty list leaves the frame unchanged. The overlays belong to an image that starts
+    /// `left` pixels from the left edge of the frame and is `imageWidth` by `imageHeight` pixels. A larger `left` moves
+    /// the drawing to the right, and 0 puts it at the left edge. Nothing is drawn outside that image.
     public func draw(_ overlays: [Overlay], on canvas: inout [UInt8], width: Int, height: Int, left: Int,
                      imageWidth: Int, imageHeight: Int) {
         guard !overlays.isEmpty, width > 0, height > 0 else { return }
-        // Copy the frame into an RGBA bitmap that Core Graphics can draw into. The fourth byte of each pixel is unused.
+        // Copy the frame into a bitmap that Core Graphics can draw into, with four bytes for each pixel. The fourth
+        // byte is unused.
         var rgba = [UInt8](repeating: 255, count: width * height * 4)
         for i in 0..<(width * height) {
             rgba[4 * i] = canvas[3 * i]; rgba[4 * i + 1] = canvas[3 * i + 1]; rgba[4 * i + 2] = canvas[3 * i + 2]
@@ -27,8 +34,8 @@ public struct OverlayPainter: OverlayDrawer {
             guard let ctx = CGContext(data: buf.baseAddress, width: width, height: height, bitsPerComponent: 8,
                                       bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
                                       bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return }
-            // Core Graphics puts the origin at the bottom left. Turn it upside down so that y grows downwards from
-            // the top left corner of the image, as in Fiji, and keep the drawing inside the image.
+            // Core Graphics puts the origin at the bottom left. Turn the drawing upside down, which makes y grow
+            // downwards from the top left corner of the image as in Fiji, and keep the drawing inside the image.
             ctx.translateBy(x: CGFloat(left), y: CGFloat(height))
             ctx.scaleBy(x: 1, y: -1)
             ctx.clip(to: CGRect(x: 0, y: 0, width: imageWidth, height: imageHeight))
@@ -37,6 +44,7 @@ public struct OverlayPainter: OverlayDrawer {
             ctx.setLineJoin(.miter)
             for o in overlays { draw(o, in: ctx) }
         }
+        // Copy the drawing back into the frame.
         for i in 0..<(width * height) {
             canvas[3 * i] = rgba[4 * i]; canvas[3 * i + 1] = rgba[4 * i + 1]; canvas[3 * i + 2] = rgba[4 * i + 2]
         }
@@ -48,8 +56,9 @@ public struct OverlayPainter: OverlayDrawer {
                 blue: CGFloat(argb & 255) / 255, alpha: CGFloat(argb >> 24 & 255) / 255)
     }
 
-    /// Draw one overlay. A shape is filled first when it has a fill colour, and its outline is drawn when it has an
-    /// outline colour or when it has no fill colour at all.
+    /// Draw one overlay in the context `ctx`. A shape is filled first when it has a fill colour. Its outline is drawn
+    /// when it has an outline colour, and also when it has no fill colour at all, because Fiji then draws it in its
+    /// default colour.
     func draw(_ o: Overlay, in ctx: CGContext) {
         let stroke = Self.colour(o.strokeColour ?? Self.defaultColour)
         let lineWidth = CGFloat(max(1, o.strokeWidth))
@@ -57,6 +66,7 @@ public struct OverlayPainter: OverlayDrawer {
         ctx.setStrokeColor(stroke)
         let outline = o.strokeColour != nil || o.fillColour == nil
 
+        // Fill and outline a path. Only a closed path is filled.
         func finish(_ path: CGPath, closed: Bool) {
             if let f = o.fillColour, closed {
                 ctx.setFillColor(Self.colour(f))
@@ -76,7 +86,8 @@ public struct OverlayPainter: OverlayDrawer {
             let path = CGMutablePath()
             path.move(to: CGPoint(x: a.x, y: a.y)); path.addLine(to: CGPoint(x: b.x, y: b.y))
             ctx.addPath(path); ctx.strokePath()
-            // An arrow head is a filled triangle at the end of the line, as long as the head size and as wide.
+            // An arrow head is a filled triangle at the end of the line. Its sides are as long as the head size plus the
+            // line width, and they open 30 degrees to each side of the line.
             if let h = head {
                 let angle = atan2(b.y - a.y, b.x - a.x), len = h + Double(lineWidth)
                 let tip = CGPoint(x: b.x, y: b.y)
@@ -117,7 +128,8 @@ public struct OverlayPainter: OverlayDrawer {
         }
     }
 
-    /// Return the installed font that matches a Java font name, with bold and italic applied when the font has them.
+    /// Return the installed font that matches the Java font `name` at `size` pixels, with bold and italic applied when
+    /// the font has them.
     static func font(_ name: String, size: Double, bold: Bool, italic: Bool) -> CTFont {
         let mapped: String
         switch name.lowercased() {
@@ -132,6 +144,7 @@ public struct OverlayPainter: OverlayDrawer {
             && (CTFontCopyPostScriptName(f) as String).lowercased() != mapped.lowercased() {
             f = CTFontCreateWithName("Helvetica" as CFString, CGFloat(max(1, size)), nil)
         }
+        // Ask for the bold or italic face of the font.
         var traits = CTFontSymbolicTraits()
         if bold { traits.insert(.traitBold) }
         if italic { traits.insert(.traitItalic) }
@@ -139,34 +152,36 @@ public struct OverlayPainter: OverlayDrawer {
         return f
     }
 
-    /// Draw text the way Fiji's text overlays do. Each line sits below the one before it, starting at the top of the
-    /// box, and lies at the left, the centre or the right of the box. A background colour fills the box first.
+    /// Draw text the way Fiji draws its text overlays. Each line sits below the one before it, starting at the top of
+    /// the box, and lies at the left, the centre or the right of the box for a justification of 0, 1 or 2. A
+    /// background colour fills the box first, and nil leaves the image visible behind the text.
     func drawText(_ string: String, box: OverlayRect, fontName: String, size: Double, bold: Bool, italic: Bool,
                   justification: Int, angle: Double, colour: CGColor, background: UInt32?, in ctx: CGContext) {
         let font = Self.font(fontName, size: size, bold: bold, italic: italic)
         let ascent = CTFontGetAscent(font), descent = CTFontGetDescent(font), leading = CTFontGetLeading(font)
         let lineHeight = ascent + descent + leading
         // Fiji ends the text of a time stamp with a line break, which adds no visible line.
-        // Helvetica draws the micro sign slanted, so it is drawn as the Greek letter mu, which Unicode counts as the
-        // same letter and which stays upright.
+        // Helvetica draws the micro sign slanted. The Greek letter mu stays upright, and Unicode counts the two as the
+        // same letter. The micro sign is therefore drawn as the Greek mu.
         var lines = string.replacingOccurrences(of: "\u{00B5}", with: "\u{03BC}").components(separatedBy: "\n")
         while lines.count > 1, lines.last?.isEmpty == true { lines.removeLast() }
 
         ctx.saveGState()
-        // Turn the text about the top left corner of the box. Fiji measures the angle counter-clockwise, which is
-        // clockwise in the upside-down coordinates used here.
+        // Turn the text about the top left corner of the box. Fiji measures the angle anticlockwise as the image is
+        // seen. That direction is clockwise in the coordinates used here, which are upside down.
         ctx.translateBy(x: box.x, y: box.y)
         if angle != 0 { ctx.rotate(by: -CGFloat(angle) * .pi / 180) }
         if let bg = background {
             ctx.setFillColor(Self.colour(bg))
             ctx.fill(CGRect(x: 0, y: 0, width: box.width, height: box.height))
         }
-        // Core Text draws glyphs upright in the usual coordinates, so flip each line back.
+        // Core Text draws letters upright in the usual coordinates. Each line is flipped back to stay upright here.
         ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
         let attributes: [NSAttributedString.Key: Any] = [
             NSAttributedString.Key(kCTFontAttributeName as String): font,
             NSAttributedString.Key(kCTForegroundColorAttributeName as String): colour,
         ]
+        // Place each line at the left, the centre or the right of the box, as its justification asks.
         for (i, text) in lines.enumerated() {
             let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attributes))
             let lineWidth = CTLineGetTypographicBounds(line, nil, nil, nil)

@@ -1,76 +1,92 @@
-#if canImport(VideoToolbox) && canImport(AVFoundation)
-import AVFoundation
-import CoreVideo
+#if os(macOS)
 import DCCore
 import Foundation
 
-/// This converter re-encodes any movie that macOS can play, such as an AVI or MOV from Fiji, as an MP4.
+/// This converter encodes a movie in any format that FFmpeg reads, such as an AVI from Fiji, again as an MP4.
 ///
-/// Each frame is decoded by AVFoundation and encoded again by the same writer the export uses, so the codec and the
-/// quality mean the same as there. The frame rate is the average rate of the video track. Sound is left out.
+/// FFmpeg is a separate program and is not part of the app. The Mac installer downloads it into the support folder of
+/// DriftCorrect, and a copy installed with Homebrew works as well. FFmpeg encodes with VideoToolbox, the video encoder
+/// of macOS, and takes the same options as the Windows export. The codec and the quality therefore mean the same as in
+/// the export. The frame rate is kept and sound is left out.
 public enum MovieConverter {
-    /// Convert the movie at `source` and save it at `destination`. A larger `quality`, from 1 to 100, keeps more
-    /// detail and gives a larger file.
+    /// The places where FFmpeg is looked for, in order. The first one is where the installer puts it. The other two are
+    /// where Homebrew installs it on Apple silicon and on Intel Macs.
+    public static let ffmpegLocations: [URL] = [
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/DriftCorrect/ffmpeg"),
+        URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg"),
+        URL(fileURLWithPath: "/usr/local/bin/ffmpeg"),
+    ]
+
+    /// The FFmpeg filter that prepares each frame, the same as `VIDEO_FILTER` of the Windows export.
+    ///
+    /// Frames are padded with black to an even width and height of at least 64 pixels, because some encoders reject
+    /// other sizes. Video stores each pixel as a brightness and two colour differences, and BT.709, the standard for HD
+    /// video, gives the formulas that turn red, green and blue into them. Video also keeps the values between 16 and 235
+    /// instead of using the full range from 0 to 255. The frames are tagged with this standard, and players then turn
+    /// them back into the same red, green and blue. The tags are set in the filter, because FFmpeg drops the output
+    /// options that would set them.
+    static let videoFilter = "pad=w='max(ceil(iw/2)*2,64)':h='max(ceil(ih/2)*2,64)',"
+        + "scale=out_color_matrix=bt709:out_range=tv,"
+        + "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+
+    /// Convert the movie at `source` and save it at `destination` with `codec`. A larger `quality`, from 1 to 100,
+    /// keeps more detail and gives a larger file. The context can cancel the conversion.
+    ///
+    /// The MP4 is written under a temporary name next to `destination` and renamed when it is complete. A failed or
+    /// cancelled run therefore leaves no partial movie.
     public static func run(source: URL, destination: URL, codec: MovieCodec, quality: Double,
                            context ctx: RunContext) throws {
-        // Find the video track and its size and frame rate.
-        let asset = AVURLAsset(url: source)
-        guard let track = asset.tracks(withMediaType: .video).first else {
-            throw DCError("\(source.lastPathComponent) has no video that macOS can read")
+        guard let ffmpeg = ffmpegLocations.first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) else {
+            throw DCError("FFmpeg is not installed. Run the Mac installer again, which downloads it.")
         }
-        let size = track.naturalSize.applying(track.preferredTransform)
-        let width = Int(abs(size.width).rounded()), height = Int(abs(size.height).rounded())
-        let fps = Double(track.nominalFrameRate)
-        guard width > 0, height > 0, fps > 0 else { throw DCError("Cannot read the frame size or rate of \(source.lastPathComponent)") }
-        let total = max(1, Int((asset.duration.seconds * fps).rounded()))
-        ctx.log("Converting \(source.lastPathComponent): \(width) x \(height), \(String(format: "%.2f", fps)) fps, about \(total) frames")
+        ctx.log("Using FFmpeg at \(ffmpeg.path)")
+        let temporary = destination.deletingLastPathComponent()
+            .appendingPathComponent(".encoding-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: temporary) }
 
-        // Decode the frames as 8-bit BGRA, turned upright the way players show them.
-        let reader = try AVAssetReader(asset: asset)
-        let output = AVAssetReaderVideoCompositionOutput(videoTracks: [track], videoSettings: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-        ])
-        output.videoComposition = AVVideoComposition(propertiesOf: asset)
-        output.alwaysCopiesSampleData = false
-        reader.add(output)
-        guard reader.startReading() else {
-            throw DCError("Cannot decode \(source.lastPathComponent): \(reader.error?.localizedDescription ?? "unknown")")
+        // Read only the first video track, prepare the frames and encode them with VideoToolbox. VideoToolbox takes the
+        // quality from 1 to 100 as it is. The tag hvc1 or avc1 lets QuickTime and Keynote play the movie, and fast
+        // start puts the index at the front of the file so that playback can begin before the whole file is read.
+        let process = Process()
+        process.executableURL = ffmpeg
+        process.arguments = [
+            "-hide_banner", "-loglevel", "error", "-y", "-i", source.path, "-map", "0:v:0", "-an",
+            "-vf", videoFilter,
+            "-c:v", codec == .hevc ? "hevc_videotoolbox" : "h264_videotoolbox", "-allow_sw", "1",
+            "-q:v", String(Int(quality.rounded())), "-pix_fmt", "yuv420p",
+            "-tag:v", codec == .hevc ? "hvc1" : "avc1", "-movflags", "+faststart", temporary.path,
+        ]
+        // Collect the error messages of FFmpeg as they arrive. Reading them only at the end could block FFmpeg once the
+        // pipe is full.
+        let errors = Pipe()
+        let lock = NSLock()
+        var message = Data()
+        errors.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            lock.lock(); message.append(chunk); lock.unlock()
         }
+        process.standardError = errors
+        process.standardOutput = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        try process.run()
 
-        // Copy each frame into RGB and pass it to the writer.
-        let writer = try MovieFileWriter(url: destination, width: width, height: height, fps: fps, codec: codec, quality: quality)
-        var rgb = [UInt8](repeating: 0, count: width * height * 3)
-        var n = 0
-        do {
-            while let sample = output.copyNextSampleBuffer() {
-                try ctx.checkCancelled()
-                guard let pb = CMSampleBufferGetImageBuffer(sample) else { continue }
-                CVPixelBufferLockBaseAddress(pb, .readOnly)
-                let base = CVPixelBufferGetBaseAddress(pb)!.assumingMemoryBound(to: UInt8.self)
-                let stride = CVPixelBufferGetBytesPerRow(pb)
-                let w = min(width, CVPixelBufferGetWidth(pb)), h = min(height, CVPixelBufferGetHeight(pb))
-                for y in 0..<h {
-                    let row = base + y * stride
-                    for x in 0..<w {
-                        let i = (y * width + x) * 3
-                        rgb[i] = row[4 * x + 2]; rgb[i + 1] = row[4 * x + 1]; rgb[i + 2] = row[4 * x]
-                    }
-                }
-                CVPixelBufferUnlockBaseAddress(pb, .readOnly)
-                try writer.append(rgb: rgb)
-                n += 1
-                ctx.progress("Converting", min(n, total), total)
-            }
-            guard reader.status == .completed else {
-                throw DCError("Cannot decode \(source.lastPathComponent): \(reader.error?.localizedDescription ?? "unknown")")
-            }
-            try writer.finish()
-        } catch {
-            reader.cancelReading()
-            writer.cancel()
-            throw error
+        // Wait for FFmpeg to finish, and stop it when the conversion is cancelled.
+        while process.isRunning {
+            if ctx.isCancelled { process.terminate() }
+            Thread.sleep(forTimeInterval: 0.2)
         }
-        ctx.log("Saved \(destination.lastPathComponent) with \(n) frames")
+        // Stop collecting and take the messages that were still waiting in the pipe.
+        errors.fileHandleForReading.readabilityHandler = nil
+        lock.lock(); message.append(errors.fileHandleForReading.readDataToEndOfFile()); lock.unlock()
+        try ctx.checkCancelled()
+        guard process.terminationStatus == 0 else {
+            let text = String(decoding: message.suffix(8000), as: UTF8.self)
+            throw DCError("FFmpeg could not convert \(source.lastPathComponent) (exit \(process.terminationStatus)):\n\(text)")
+        }
+        // Put the finished movie in place, replacing an older file of the same name.
+        _ = try FileManager.default.replaceItemAt(destination, withItemAt: temporary)
+        ctx.log("Saved \(destination.lastPathComponent)")
     }
 }
 #endif

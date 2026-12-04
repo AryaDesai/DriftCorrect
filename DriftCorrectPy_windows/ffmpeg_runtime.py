@@ -1,4 +1,5 @@
-"""This module streams gray frames through the bundled FFmpeg into an HEVC or H.264 movie.
+"""This module streams gray or colour frames through the bundled FFmpeg into an HEVC or H.264 movie, and converts
+other movies to MP4.
 
 The encoder is chosen once for each codec in a process. NVIDIA NVENC is tried first, then Apple VideoToolbox, Intel Quick
 Sync and the CPU encoder.
@@ -47,15 +48,34 @@ def encoders(codec="hevc", quality=DEFAULT_QUALITY):
     )
 
 
-def input_command(width, height, fps):
+# Frames are padded with black to an even width and height of at least 64 pixels, because some encoders reject other
+# sizes. Video stores each pixel as a brightness and two colour differences. BT.709, the standard for HD video, gives
+# the formulas that turn red, green and blue into these three values. Video also keeps the values between 16 and 235
+# instead of using the full range from 0 to 255. The frames are tagged with this standard, and players then turn them
+# back into the same red, green and blue. The tags are set in the filter, because FFmpeg drops the output options that
+# would set them. Gray frames look the same under any standard.
+COLOUR_FILTER = ("scale=out_color_matrix=bt709:out_range=tv,"
+                 "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv")
+VIDEO_FILTER = "pad=w='max(ceil(iw/2)*2,64)':h='max(ceil(ih/2)*2,64)'," + COLOUR_FILTER
+
+
+def input_command(width, height, fps, pixel_format="gray"):
+    """Return the start of an FFmpeg command that reads raw frames of `width` by `height` pixels from standard input
+    and plays them at `fps` frames per second. `pixel_format` is gray for (height, width) frames and rgb24 for
+    (height, width, 3) frames."""
     return [
         imageio_ffmpeg.get_ffmpeg_exe(),
         "-hide_banner", "-loglevel", "error", "-y",
-        "-f", "rawvideo", "-pix_fmt", "gray",
+        "-f", "rawvideo", "-pix_fmt", pixel_format,
         "-s", f"{width}x{height}",
         "-r", str(fps), "-i", "-", "-an",
-        "-vf", "pad=w='max(ceil(iw/2)*2,64)':h='max(ceil(ih/2)*2,64)'",
+        "-vf", VIDEO_FILTER,
     ]
+
+
+def pixel_format(frame):
+    """Return the FFmpeg pixel format of `frame`, a gray (height, width) or colour (height, width, 3) uint8 array."""
+    return "rgb24" if frame.ndim == 3 else "gray"
 
 # This holds the name of the encoder chosen for each codec in this process.
 _selected = {}
@@ -76,8 +96,8 @@ def candidate_encoders(codec, quality):
 
 
 def select_encoder(first, fps, codec=CODECS[0], quality=DEFAULT_QUALITY):
-    """Return the options of the first encoder that can encode `first`, a gray uint8 frame. The choice is kept for
-    each codec in this process.
+    """Return the options of the first encoder that can encode `first`, a gray or colour uint8 frame. The choice is
+    kept for each codec in this process.
 
     The remembered encoder is still tested, so that a changed driver or GPU falls through to the next encoder.
     """
@@ -86,7 +106,7 @@ def select_encoder(first, fps, codec=CODECS[0], quality=DEFAULT_QUALITY):
     height, width = first.shape[:2]
     failures = []
     for name, options in candidate_encoders(codec, quality):
-        command = input_command(width, height, fps) + options + ["-frames:v", "1", "-f", "null", "-"]
+        command = input_command(width, height, fps, pixel_format(first)) + options + ["-frames:v", "1", "-f", "null", "-"]
         try:
             result = subprocess.run(command, input=first.tobytes(), capture_output=True,
                                     timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -108,7 +128,8 @@ def select_encoder(first, fps, codec=CODECS[0], quality=DEFAULT_QUALITY):
 
 
 class MovieWriter:
-    """Push gray uint8 frames (height, width) to an HEVC or H.264 MP4 through FFmpeg.
+    """Push gray (height, width) or colour (height, width, 3) uint8 frames to an HEVC or H.264 MP4 through FFmpeg.
+    Every frame of a movie must be gray when the first one is gray, and in colour when the first one is in colour.
 
     The file is written under a temporary name and renamed on close(), so a
     failed run leaves no partial movie. Frames are padded to even sizes of
@@ -126,24 +147,29 @@ class MovieWriter:
         self._errors = None
         self._temporary = None
         self._frames = 0
+        self._shape = None
 
     def _start(self, first):
         options = select_encoder(first, self.fps, self.codec, self.quality)
         handle, self._temporary = tempfile.mkstemp(prefix=".encoding-", suffix=".mp4", dir=self.output_path.parent)
         os.close(handle)
-        command = input_command(self.width, self.height, self.fps) + options + [
+        self._shape = first.shape
+        command = input_command(self.width, self.height, self.fps, pixel_format(first)) + options + [
             "-tag:v", "hvc1" if self.codec == "hevc" else "avc1", "-movflags", "+faststart", self._temporary]
         self._errors = tempfile.TemporaryFile()
         self._process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=self._errors,
                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
-    def append(self, gray):
-        if gray.shape != (self.height, self.width) or gray.dtype != np.uint8:
-            raise ValueError("Movie frames must be uint8 arrays of the declared size")
+    def append(self, frame):
+        if frame.shape[:2] != (self.height, self.width) or frame.shape[2:] not in ((), (3,)) or frame.dtype != np.uint8:
+            raise ValueError("Movie frames must be gray or RGB uint8 arrays of the declared size")
+        # The first frame starts FFmpeg and fixes whether the movie is gray or in colour.
         if self._process is None:
-            self._start(gray)
+            self._start(frame)
+        if frame.shape != self._shape:
+            raise ValueError("Every frame of a movie must be gray, or every frame must be in colour")
         try:
-            self._process.stdin.write(np.ascontiguousarray(gray).tobytes())
+            self._process.stdin.write(np.ascontiguousarray(frame).tobytes())
         except BrokenPipeError:
             self._fail()
         self._frames += 1
@@ -175,3 +201,31 @@ class MovieWriter:
         self._process = None
         if self._temporary:
             Path(self._temporary).unlink(missing_ok=True)
+
+
+def convert_movie(source, destination, codec=CODECS[0], quality=DEFAULT_QUALITY):
+    """Convert the video of the movie `source` to an MP4 at `destination`.
+
+    The movie can be in any format that FFmpeg reads, such as an AVI from Fiji. `codec` is hevc or h264, and `quality`
+    runs from 1 to 100, where a larger value keeps more detail and gives a larger file. The encoder and its options are
+    the ones the movie writer uses. The frame rate is kept and sound is left out. The MP4 is written under a temporary
+    name and renamed when it is complete. A failed run therefore leaves no partial movie.
+    """
+    # Find a working encoder by encoding a black frame, as the movie writer does with its first frame.
+    options = select_encoder(np.zeros((64, 64), np.uint8), 2, codec, quality)
+    destination = Path(destination)
+    handle, temporary = tempfile.mkstemp(prefix=".encoding-", suffix=".mp4", dir=destination.parent)
+    os.close(handle)
+    # Read only the first video track, pad and tag the frames as the movie writer does, and encode them.
+    command = [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
+               "-map", "0:v:0", "-an", "-vf", VIDEO_FILTER] + options + [
+        "-tag:v", "hvc1" if codec == "hevc" else "avc1", "-movflags", "+faststart", temporary]
+    # Run FFmpeg and report its own message when it fails. The temporary file is always removed at the end.
+    try:
+        result = subprocess.run(command, capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if result.returncode:
+            detail = result.stderr.decode("utf-8", errors="replace")[-8000:]
+            raise RuntimeError(f"FFmpeg could not convert {Path(source).name} (exit {result.returncode}):\n{detail}")
+        os.replace(temporary, destination)
+    finally:
+        Path(temporary).unlink(missing_ok=True)

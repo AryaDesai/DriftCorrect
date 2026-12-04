@@ -31,6 +31,39 @@ public struct Padding: Equatable, Sendable {
     }
 }
 
+/// A box of whole pixels, given by its first and last row and its first and last column. Both ends are inside the box.
+public struct PixelBox: Equatable, Sendable {
+    public var top: Int, bottom: Int, left: Int, right: Int
+    public init(top: Int, bottom: Int, left: Int, right: Int) {
+        self.top = top; self.bottom = bottom; self.left = left; self.right = right
+    }
+
+    public var height: Int { bottom - top + 1 }
+    public var width: Int { right - left + 1 }
+
+    /// Return the part of a canvas of `width` by `height` pixels that the boxes reach when each is moved by its
+    /// transform onto the canvas padded by `pad`.
+    ///
+    /// Each entry of `boxes` holds the pixels above 0 of one frame, and nil for a frame that is 0 everywhere. A frame
+    /// is moved by interpolating between the four nearest pixels. A moved pixel therefore reaches at most the whole
+    /// pixels on either side of its new position, and rounding the corners outwards keeps every pixel above 0. The
+    /// result is the whole canvas when no frame holds a pixel above 0.
+    public static func reached(boxes: [PixelBox?], transforms: [Rigid], pad: Padding, width: Int, height: Int) -> PixelBox {
+        var minX = Double.infinity, maxX = -Double.infinity, minY = Double.infinity, maxY = -Double.infinity
+        for (box, m) in zip(boxes, transforms) {
+            guard let box = box else { continue }
+            for (x, y) in [(box.left, box.top), (box.right, box.top), (box.left, box.bottom), (box.right, box.bottom)] {
+                let q = m.apply(x: Double(x), y: Double(y))
+                minX = min(minX, q.x + Double(pad.left)); maxX = max(maxX, q.x + Double(pad.left))
+                minY = min(minY, q.y + Double(pad.top)); maxY = max(maxY, q.y + Double(pad.top))
+            }
+        }
+        guard minX.isFinite else { return PixelBox(top: 0, bottom: height - 1, left: 0, right: width - 1) }
+        return PixelBox(top: max(0, Int(minY.rounded(.down))), bottom: min(height - 1, Int(maxY.rounded(.up))),
+                        left: max(0, Int(minX.rounded(.down))), right: min(width - 1, Int(maxX.rounded(.up))))
+    }
+}
+
 public enum Shift {
     /// Round as `round(x)` does in Python, where a half goes to the even value.
     @inline(__always) public static func pyRound(_ v: Double) -> Int { Int(v.rounded(.toNearestOrEven)) }

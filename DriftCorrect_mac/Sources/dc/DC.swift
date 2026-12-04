@@ -285,7 +285,7 @@ struct CorrectZ: ParsableCommand {
 struct Export: ParsableCommand {
     static let configuration = CommandConfiguration(
         abstract: "Write MP4 movies of a TIFF or ND2 file, one for each channel or one composite, next to the file.",
-        discussion: "Each channel is shown in the colour and display range the file stores, from Fiji or the microscope. Channels without a range get automatic brightness. Fiji overlays such as scale bars and time stamps are drawn.")
+        discussion: "Each channel is shown in the colour and display range that the file stores, from Fiji or from the microscope. Channels without a range get automatic brightness. The overlays that Fiji saved, such as scale bars and time stamps, are drawn.")
 
     @Argument(help: "An OME-TIFF or ND2 file.")
     var movie: String
@@ -293,8 +293,11 @@ struct Export: ParsableCommand {
     @Option(help: "The channel to export, given as a name or as an index that starts at 0. Without it every channel is exported.")
     var channel: String?
 
-    @Flag(help: "Write one movie with every channel in its colour, added together as in Fiji's composite view. --channel is then not used.")
+    @Flag(help: "Write one movie with several channels in their colours, added together as in the composite view of Fiji. The channel option is then not used.")
     var composite = false
+
+    @Option(help: "The channels of the composite, given as names or as indices that start at 0, separated by commas, such as GFP,RFP. Without it the composite shows every channel.")
+    var compositeChannels: String?
 
     @Option(help: "Show this slice, counted from 1. Without it the movie shows the maximum projection along z.")
     var slice: Int?
@@ -308,6 +311,15 @@ struct Export: ParsableCommand {
     @Option(help: "A second OME-TIFF or ND2 file, shown to the right of the first one.")
     var compare: String?
 
+    @Option(help: "Draw the time at the top left and a scale bar of this length in µm at the bottom right of every frame. Without it neither is drawn.")
+    var scaleBar: Double?
+
+    @Option(help: "The size of a pixel in µm for the scale bar. Without it each file's own pixel size is used.")
+    var pixelSize: Double?
+
+    @Option(help: "The time between frames in seconds. The time stamp shows the time in minutes. Without it each file's own time step is used.")
+    var frameInterval: Double?
+
     @Option(help: "hevc (default) or h264. H.264 plays in more programs, and its files are larger.")
     var codec = "hevc"
 
@@ -320,6 +332,9 @@ struct Export: ParsableCommand {
         var o = ExportOptions(source: URL(fileURLWithPath: movie))
         (o.channelIndex, o.channelName) = parseChannel(channel)
         o.composite = composite
+        o.compositeChannels = compositeChannels.map { list in
+            list.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        }
         o.slice = slice
         o.fps = fps
         switch contrast.lowercased() {
@@ -328,6 +343,9 @@ struct Export: ParsableCommand {
         default: throw ValidationError("--contrast must be movie or frame")
         }
         o.compare = compare.map { URL(fileURLWithPath: $0) }
+        o.scaleBar = scaleBar
+        o.pixelSize = pixelSize
+        o.frameInterval = frameInterval
         guard let c = MovieCodec(rawValue: codec.lowercased()) else { throw ValidationError("--codec must be hevc or h264") }
         guard quality.isFinite && quality >= 1 && quality <= 100 else { throw ValidationError("--quality must be between 1 and 100") }
         let start = Date()

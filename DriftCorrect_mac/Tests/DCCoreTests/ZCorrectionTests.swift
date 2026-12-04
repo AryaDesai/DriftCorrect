@@ -533,12 +533,18 @@ final class ZCorrectionTests: XCTestCase {
             XCTAssertLessThan(difference / total, 0.05, "t\(t)")
         }
         // The disc is centred in the scene, and the output canvas grows evenly enough that it stays near the middle.
+        // The output starts at the top left corner of the part of the padded canvas that holds image.
         let width = out.x, height = out.y
         var sx = 0.0, sy = 0.0, n = 0.0
         for y in 0..<height { for x in 0..<width where first[y * width + x] > 400 { sx += Double(x); sy += Double(y); n += 1 } }
         let pad = Padding.covering(transforms: r.transforms[0], width: Self.size, height: Self.size)
-        XCTAssertEqual(sx / n - Double(pad.left), Double(Self.size - 1) / 2, accuracy: 3)
-        XCTAssertEqual(sy / n - Double(pad.top), Double(Self.size - 1) / 2, accuracy: 3)
+        let input = try TIFFSource(url: tif)
+        let crop = PixelBox.reached(boxes: try (0..<moves.count).map { try input.readFrame(t: $0, p: 0).contentBox() },
+                                    transforms: r.transforms[0], pad: pad, width: Self.size + pad.left + pad.right,
+                                    height: Self.size + pad.top + pad.bottom)
+        XCTAssertEqual([crop.width, crop.height], [width, height])
+        XCTAssertEqual(sx / n + Double(crop.left - pad.left), Double(Self.size - 1) / 2, accuracy: 3)
+        XCTAssertEqual(sy / n + Double(crop.top - pad.top), Double(Self.size - 1) / 2, accuracy: 3)
     }
 
     /// A movie writer that keeps the frames in memory.
@@ -573,7 +579,7 @@ final class ZCorrectionTests: XCTestCase {
         let source = try TIFFSource(url: moved)
         for t in 0..<3 {
             let plane = try source.readFrame(t: t, p: 0).floatPlane(6)
-            // The file has no colours, so each frame is the gray image with equal red, green and blue.
+            // The file has no colours. Each frame is therefore the gray image with equal red, green and blue.
             let gray = Contrast.autoContrast(plane)
             XCTAssertEqual(recorder.movies[0].movie.frames[t], gray.flatMap { [$0, $0, $0] }, "t\(t)")
         }
@@ -602,7 +608,7 @@ final class ZCorrectionTests: XCTestCase {
         recorder = Recorder()
         _ = try ExportPipeline.run(options: o, backend: CPUBackend(), movies: recorder, context: .silent())
         let first = recorder.movies[0].movie.frames[0]
-        // Each pixel holds 3 bytes, so a row of the frame is 3 * 2 * n bytes and each half is 3 * n bytes.
+        // Each pixel holds 3 bytes. A row of the frame then holds 3 * 2 * n bytes, and each half holds 3 * n bytes.
         for y in 0..<n {
             let row = 3 * y * 2 * n
             XCTAssertEqual(first[row..<(row + 3 * n)], first[(row + 3 * n)..<(row + 6 * n)])
@@ -611,5 +617,32 @@ final class ZCorrectionTests: XCTestCase {
         // A slice outside the stack is refused.
         o.slice = Self.slices + 1
         XCTAssertThrowsError(try ExportPipeline.run(options: o, backend: CPUBackend(), movies: Recorder(), context: .silent()))
+    }
+
+    /// The movie leaves out the rows and columns that are 0 in every timepoint.
+    func testExportLeavesOutBlackBorders() throws {
+        let url = tmp.appendingPathComponent("borders.ome.tif")
+        let w = try OMETIFFWriter(url: url, t: 2, c: 1, z: 1, y: 40, x: 60, type: .uint16,
+                                  metadata: ImageMetadata(channelNames: ["GFP"]))
+        for (rows, columns) in [(5..<31, 10..<50), (8..<35, 12..<53)] {
+            let v = Volume(c: 1, z: 1, y: 40, x: 60, type: .uint16, zeroed: true)
+            let p = v.storage.raw.assumingMemoryBound(to: UInt16.self)
+            for y in rows { for x in columns { p[y * 60 + x] = 100 } }
+            try w.writeVolume(v)
+        }
+        try w.finish()
+        let recorder = Recorder()
+        _ = try ExportPipeline.run(options: ExportOptions(source: url), backend: CPUBackend(), movies: recorder,
+                                   context: .silent())
+        // Rows 5 to 34 and columns 10 to 52 hold image in some timepoint.
+        let movie = recorder.movies[0]
+        XCTAssertEqual([movie.width, movie.height], [43, 30])
+        let first = movie.movie.frames[0]
+        XCTAssertEqual(first.count, 43 * 30 * 3)
+        // The top left pixel of the movie is row 5 and column 10 of the image, which is lit in the first timepoint. The
+        // channel is GFP and shows in green, which is the second byte of each pixel. Row 29 of the movie is row 34 of
+        // the image, which is black in the first timepoint.
+        XCTAssertEqual(Array(first[0..<3]), [0, 255, 0])
+        XCTAssertEqual(Array(first[(29 * 43 * 3)..<(29 * 43 * 3 + 3)]), [0, 0, 0])
     }
 }

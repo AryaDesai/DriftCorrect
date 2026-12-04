@@ -30,7 +30,7 @@ public enum TIFFConcat {
             for (i, s) in stacks.enumerated().dropFirst() {
                 if s.omeXML == nil {
                     context.log("Warning: \(sorted[i].lastPathComponent) has no OME metadata")
-                } else if s.metadata.withoutStagePositions != ref.metadata.withoutStagePositions {
+                } else if s.metadata.withoutTimepointValues != ref.metadata.withoutTimepointValues {
                     context.log("Warning: OME metadata in \(sorted[i].lastPathComponent) differs from \(firstURL.lastPathComponent)")
                 }
             }
@@ -56,8 +56,10 @@ public enum TIFFConcat {
             let names = px.channelNames.compactMap { $0 }.filter { !$0.isEmpty }
             if !names.isEmpty { meta.channelNames = names }
         }
-        // The channel colours also come from the first file.
+        // The channel colours and wavelengths also come from the first file.
         meta.channelDisplays = ref.metadata.channelDisplays
+        meta.excitationWavelengths = ref.metadata.excitationWavelengths
+        meta.emissionWavelengths = ref.metadata.emissionWavelengths
 
         // Join the stage z positions along T in the same order as the frames. They are kept only when every file
         // has them.
@@ -67,6 +69,28 @@ public enum TIFFConcat {
             meta.stageZStep = ref.metadata.stageZStep
         } else if stages.contains(where: { $0 != nil }) {
             context.log("Warning: some files have no stage z positions; they are left out of the joined file")
+        }
+
+        // Join the acquisition times along T. The times of each file start at its own beginning. Each later file is
+        // therefore moved to start one measured time step after the last timepoint before it. The real pause between
+        // two files is not stored. The times are kept only when every file has them.
+        let times = stacks.map { $0.metadata.timeOffsets }
+        if times.allSatisfy({ $0 != nil && !$0!.isEmpty }) {
+            var joined: [Double] = []
+            for list in times.map({ $0! }) {
+                // The first file keeps its times. A later file starts one step after the joined times end. The step is
+                // measured from the joined times, or from the new file when only one timepoint came before it.
+                var start = list[0]
+                if let last = joined.last {
+                    var sofar = ImageMetadata(channelNames: [])
+                    sofar.timeOffsets = joined.count > 1 ? joined : list
+                    start = last + (sofar.measuredStep ?? 0)
+                }
+                joined += list.map { $0 - list[0] + start }
+            }
+            meta.timeOffsets = joined
+        } else if times.contains(where: { $0 != nil }) {
+            context.log("Warning: some files have no acquisition times; they are left out of the joined file")
         }
 
         let sameType = stacks.allSatisfy { $0.sampleType == ref.sampleType }

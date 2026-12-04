@@ -360,6 +360,31 @@ def place(steps, poses, smoothing, width, height):
     return [shift(mid_x - cx[t], mid_y - cy[t]) @ rotation(turn_back[t], cx[t], cy[t]) @ chain[t] for t in range(len(chain))]
 
 
+def reached_box(boxes, transforms, pad, width, height):
+    """Return the part of a canvas of `width` by `height` pixels that the boxes reach when each is moved by its
+    transform onto the canvas padded by `pad` = (top, bottom, left, right).
+
+    Each entry of `boxes` is (top, bottom, left, right), the first and last row and column that hold pixels above 0 in
+    one frame, or None for a frame that is 0 everywhere. A frame is moved by interpolating between the four nearest
+    pixels. A moved pixel therefore reaches at most the whole pixels on either side of its new position, and rounding
+    the corners outwards keeps every pixel above 0. The result has the same form, with both ends inside the box. It is
+    the whole canvas when no frame holds a pixel above 0.
+    """
+    xs, ys = [], []
+    for box, m in zip(boxes, transforms):
+        if box is None:
+            continue
+        top, bottom, left, right = box
+        for x, y in ((left, top), (right, top), (left, bottom), (right, bottom)):
+            qx, qy = apply(m, x, y)
+            xs.append(qx + pad[2])
+            ys.append(qy + pad[0])
+    if not xs:
+        return 0, height - 1, 0, width - 1
+    return (max(0, math.floor(min(ys))), min(height - 1, math.ceil(max(ys))),
+            max(0, math.floor(min(xs))), min(width - 1, math.ceil(max(xs))))
+
+
 def covering_pad(transforms, width, height):
     """Return the padding (top, bottom, left, right) that keeps every pixel on the canvas when frames of the given
     size are moved by `transforms`."""

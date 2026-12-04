@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import centroid_align_xy
 import image_match
 import z_drift
-from useful_functions import detect_embryo_xy, find_largest_mask_xy, normalize_threshold_params, save_ome_tiff
+from useful_functions import content_box, detect_embryo_xy, find_largest_mask_xy, normalize_threshold_params, save_ome_tiff
 
 SIZE, DEPTH, SLICES, BASE = 160, 44, 14, 14
 
@@ -254,9 +254,17 @@ def test_centroid_method_is_the_original_shift(tmp_path, centre):
     # slice z + offsets[t].
     table = np.genfromtxt(tmp_path / "aligned_P0_concat" / "P0_concat_xy_z_shifts.csv", delimiter=",", names=True)
     assert list(table["shift_slices"]) == offsets
-    assert out.shape == (4, 1, SLICES + 3, SIZE + top + bottom, SIZE + left + right)
+    # The output keeps only the part of the canvas that the pixels above 0 reach. The background of these frames is
+    # 0, so the crop cuts into the canvas.
+    crop = image_match.reached_box([content_box(f) for f in frames], [image_match.shift(dx, dy) for dy, dx in expected],
+                                   (top, bottom, left, right), SIZE + left + right, SIZE + top + bottom)
+    assert crop != (0, SIZE + top + bottom - 1, 0, SIZE + left + right - 1)
+    assert out.shape == (4, 1, SLICES + 3, crop[1] - crop[0] + 1, crop[3] - crop[2] + 1)
     for t, (f, (dy, dx)) in enumerate(zip(frames, expected)):
         padded = np.pad(f[0].astype(np.float32), ((0, 0), (top, bottom), (left, right)))
         moved = ndimage.shift(padded, (0, dy, dx), order=1, mode="constant", cval=0).clip(0, 65535).astype(np.uint16)
         first = offsets[t]
-        assert np.array_equal(out[t, 0, first:first + SLICES], moved), t
+        kept = out[t, 0, first:first + SLICES]
+        assert np.array_equal(kept, moved[:, crop[0]:crop[1] + 1, crop[2]:crop[3] + 1]), t
+        # The crop removed no pixel above 0.
+        assert kept.astype(np.int64).sum() == moved.astype(np.int64).sum(), t

@@ -9,20 +9,24 @@ public final class TIFFStack: @unchecked Sendable {
     public let tiff: TIFFFile
     public let t: Int, c: Int, z: Int, y: Int, x: Int
     public let sampleType: SampleType
-    /// True when every page is an 8-bit RGB image, such as a stack that Fiji flattened. Each channel of the file is
-    /// then shown as three channels, red, green and blue, so `c` is three times the number of channels in the file.
+    /// True when every page is a colour (RGB) image with one byte for each colour, such as a stack that Fiji
+    /// flattened. Each channel of the file is then shown as three channels, red, green and blue, and `c` is three
+    /// times the number of channels in the file.
     public let isRGB: Bool
     public let metadata: ImageMetadata
     /// The drawings that Fiji saved on top of the images, with the channel, slice and frame each belongs to. The
-    /// channel counts the channels of the file, so in an RGB file channel 1 is the whole RGB image.
+    /// channel counts the channels of the file. In an RGB file, channel 1 is therefore the whole colour image.
     public let overlays: [Overlay]
-    /// The number of Fiji drawings of a kind that cannot be drawn, such as an image pasted onto the image.
+    /// The number of drawings that Fiji saved and that are left out, such as pictures pasted onto the image.
     public let skippedOverlays: Int
     /// The OME-XML text of the first page when present, which is `tif.ome_metadata` in tifffile.
     public let omeXML: String?
     /// The stride of each axis in the page index, in pages.
     private let strideT: Int, strideC: Int, strideZ: Int
     private let firstPage: Int
+    /// True when the file has one page and stores all planes one after another behind it, as Fiji saves a stack
+    /// larger than 4 GB. The page index of a plane is then its place among the stored planes.
+    private let storedPlanes: Bool
 
     public var shape: (t: Int, c: Int, z: Int, y: Int, x: Int) { (t, c, z, y, x) }
     public var pagesPerTimepoint: Int { c * z }
@@ -50,6 +54,7 @@ public final class TIFFStack: @unchecked Sendable {
         var meta: ImageMetadata?
         var ome: String?
         var first = 0
+        var stored = false
         // The settings that Fiji writes into the description, such as the display mode and range.
         var imageJ: [String: String]?
 
@@ -68,14 +73,22 @@ public final class TIFFStack: @unchecked Sendable {
             // The pages follow the axes as written, with T slowest, then C, then Z.
             let ordered = axes.filter { "TCZ".contains($0) }
             order = "XY" + String(ordered.reversed())
+            // Read the channel names, and the sizes and the time step in the units that the description names. The
+            // units are micrometres and seconds when none is named, as DriftCorrect writes them.
+            var list: [String] = (0..<sizes.c).map { "ch\($0)" }
             if let ch = json["Channel"] as? [String: Any], let names = ch["Name"] {
-                let list: [String] = (names as? [String]) ?? ((names as? String).map { [$0] } ?? [])
-                meta = ImageMetadata(channelNames: list,
-                                     physicalSizeX: (json["PhysicalSizeX"] as? NSNumber)?.doubleValue,
-                                     physicalSizeY: (json["PhysicalSizeY"] as? NSNumber)?.doubleValue,
-                                     physicalSizeZ: (json["PhysicalSizeZ"] as? NSNumber)?.doubleValue,
-                                     timeIncrement: (json["TimeIncrement"] as? NSNumber)?.doubleValue)
+                list = (names as? [String]) ?? ((names as? String).map { [$0] } ?? [])
             }
+            func value(_ key: String, standard: String, scale: (String) -> Double?) -> Double? {
+                guard let v = (json[key] as? NSNumber)?.doubleValue,
+                      let s = scale((json[key + "Unit"] as? String) ?? standard) else { return nil }
+                return v * s
+            }
+            meta = ImageMetadata(channelNames: list,
+                                 physicalSizeX: value("PhysicalSizeX", standard: "µm", scale: Units.micrometres),
+                                 physicalSizeY: value("PhysicalSizeY", standard: "µm", scale: Units.micrometres),
+                                 physicalSizeZ: value("PhysicalSizeZ", standard: "µm", scale: Units.micrometres),
+                                 timeIncrement: value("TimeIncrement", standard: "s", scale: Units.seconds))
         } else if desc.contains("<OME"), let px = OMEXML.parse(desc) {
             // Next try OME-XML.
             ome = desc
@@ -97,13 +110,34 @@ public final class TIFFStack: @unchecked Sendable {
             let cc = Int(kv["channels"] ?? "") ?? 1
             let zz = Int(kv["slices"] ?? "") ?? 1
             var tt = Int(kv["frames"] ?? "") ?? 1
-            if cc * zz * tt != n { tt = max(1, n / max(1, cc * zz)) }
+            // A stack larger than 4 GB has only its first page, and the description counts the planes stored behind
+            // it. Every plane must lie inside the file.
+            var planes = n
+            if let images = Int(kv["images"] ?? ""), n == 1, images > 1 {
+                guard p0.compression == 1, let start = p0.stripOffsets.first,
+                      start + UInt64(images) * UInt64(p0.decodedByteCount) <= tiff.file.size else {
+                    throw DCError("\(tiff.url.lastPathComponent): the file is shorter than the \(images) planes it declares")
+                }
+                stored = true
+                planes = images
+            }
+            if cc * zz * tt != planes { tt = max(1, planes / max(1, cc * zz)) }
             sizes = (tt, cc, zz)
             order = "XYCZT"
-            meta = ImageMetadata(channelNames: (0..<cc).map { "ch\($0)" },
-                                 physicalSizeX: 1, physicalSizeY: 1,
-                                 physicalSizeZ: Double(kv["spacing"] ?? "") ?? 1,
-                                 timeIncrement: Double(kv["finterval"] ?? ""))
+            meta = ImageMetadata(channelNames: (0..<cc).map { "ch\($0)" })
+            // Fiji stores the pixels in one unit of length in the resolution tags, and the unit and the distance
+            // between slices in the description. y and z can name their own units. A file without a unit is not
+            // calibrated, and its sizes stay unknown.
+            let unit = kv["unit"] ?? ""
+            let toMicrometres = (x: Units.micrometres(unit), y: Units.micrometres(kv["yunit"] ?? unit),
+                                 z: Units.micrometres(kv["zunit"] ?? unit))
+            if let s = toMicrometres.x, let r = p0.xResolution { meta?.physicalSizeX = s / r }
+            if let s = toMicrometres.y, let r = p0.yResolution { meta?.physicalSizeY = s / r }
+            if let s = toMicrometres.z, let d = Double(kv["spacing"] ?? ""), d > 0 { meta?.physicalSizeZ = s * d }
+            // The time between frames is in the time unit of Fiji, which is seconds when none is named.
+            if let s = Units.seconds(kv["tunit"] ?? "sec"), let f = Double(kv["finterval"] ?? ""), f > 0 {
+                meta?.timeIncrement = s * f
+            }
         } else {
             // Otherwise treat the file as a plain TIFF with one plane for each timepoint.
             sizes = (n, 1, 1)
@@ -112,12 +146,12 @@ public final class TIFFStack: @unchecked Sendable {
         t = sizes.t; z = sizes.z
         c = isRGB ? sizes.c * 3 : sizes.c
         firstPage = first
+        storedPlanes = stored
         omeXML = ome
-        var m = meta ?? ImageMetadata(channelNames: (0..<sizes.c).map { "ch\($0)" },
-                                      physicalSizeX: 1, physicalSizeY: 1, physicalSizeZ: 1, timeIncrement: nil)
+        var m = meta ?? TIFFStack.plainMetadata(p0, channels: sizes.c)
         // An RGB file gets the names red, green and blue, with the file channel in front when there is more than one.
-        // Each part is shown in its own colour over the full range of 8-bit values, so together they give back the
-        // RGB image.
+        // Each part is shown in its own colour over the full range from 0 to 255. Together the three parts give back the
+        // colour image.
         var found: [(overlay: Overlay, stackPosition: Int)] = []
         var skipped = 0
         if isRGB {
@@ -144,17 +178,28 @@ public final class TIFFStack: @unchecked Sendable {
                 if ranges == nil, sizes.c == 1, let lo = Double(kv["min"] ?? ""), let hi = Double(kv["max"] ?? ""), hi > lo {
                     ranges = [lo...hi]
                 }
-                // In grayscale mode Fiji shows every channel in gray, whatever its colour table.
-                if kv["mode"] == "grayscale" { luts = nil }
+                // In grayscale mode Fiji shows every channel in gray, whatever its colour table. Otherwise a channel
+                // without a colour table gets the colour that its name suggests, as chosen below.
+                let grayscale = kv["mode"] == "grayscale"
                 if luts?.count != sizes.c { luts = nil }
-                if luts != nil || ranges != nil {
+                if luts != nil || ranges != nil || grayscale {
+                    let guesses = ChannelDisplay.guessed(names: Array(m.channelNames.prefix(sizes.c)),
+                                                         excitations: m.excitationWavelengths,
+                                                         emissions: m.emissionWavelengths)
                     m.channelDisplays = (0..<sizes.c).map { ci in
-                        ChannelDisplay(lut: luts?[ci] ?? ChannelDisplay.gray.lut, range: ranges?[ci])
+                        let lut = grayscale ? ChannelDisplay.gray.lut : luts?[ci] ?? guesses[ci].lut
+                        return ChannelDisplay(lut: lut, range: ranges?[ci])
                     }
                 }
             }
         } else if let table = palette, sizes.c == 1, !isRGB {
             m.channelDisplays = [ChannelDisplay(lut: table)]
+        }
+        // A file that stores no colours gets the colours that its wavelengths and channel names suggest.
+        if m.channelDisplays == nil {
+            m.channelDisplays = ChannelDisplay.guessed(names: (0..<sizes.c).map { ExportPipeline.name($0, m.channelNames) },
+                                                       excitations: m.excitationWavelengths,
+                                                       emissions: m.emissionWavelengths)
         }
         metadata = m
         // An overlay of a stack that is not a hyperstack stores its place in the stack, counted from 1. Fiji orders
@@ -193,8 +238,20 @@ public final class TIFFStack: @unchecked Sendable {
         }
     }
 
-    /// Return the colour table of a palette image, scaled from 16 bits to 8 bits, or nil when the page has none.
-    /// Only an 8-bit page has a table of 256 colours.
+    /// Return the metadata of a TIFF that stores no description of its own. Its pixel size comes from the resolution
+    /// tags when they count pixels per centimetre. A resolution per inch is left out, because programs write it for
+    /// printing, such as 72 pixels per inch, and it says nothing about the size of the sample.
+    static func plainMetadata(_ page: TIFFPage, channels: Int) -> ImageMetadata {
+        var m = ImageMetadata(channelNames: (0..<channels).map { "ch\($0)" })
+        if page.resolutionUnit == 3 {
+            m.physicalSizeX = page.xResolution.map { 1e4 / $0 }
+            m.physicalSizeY = page.yResolution.map { 1e4 / $0 }
+        }
+        return m
+    }
+
+    /// Return the colour table of a palette image, scaled from levels up to 65535 down to levels up to 255. Return nil
+    /// when the page has no table. Only a page with one byte for each value has a table of 256 colours.
     static func paletteTable(_ page: TIFFPage) -> [UInt8]? {
         guard page.photometric == 3, page.colorMap.count == 768 else { return nil }
         var lut = [UInt8](repeating: 0, count: 768)
@@ -240,17 +297,26 @@ public final class TIFFStack: @unchecked Sendable {
     }
 
     /// Read one plane of channel `ci` into `destination`. A gray file stores each plane as its own page. An RGB file
-    /// stores red, green and blue of a pixel next to each other in one page, so the page is read whole and every
+    /// stores red, green and blue of a pixel next to each other in one page. The page is then read whole, and every
     /// third byte, starting at the colour of the channel, is copied out.
     private func readPlane(t ti: Int, c ci: Int, z zi: Int, into destination: UnsafeMutableRawPointer) throws {
         guard isRGB else {
-            try tiff.readPage(pageIndex(t: ti, c: ci, z: zi), into: destination)
+            try readStored(pageIndex(t: ti, c: ci, z: zi), into: destination)
             return
         }
         let colour = ci % 3
         var rgb = [UInt8](repeating: 0, count: x * y * 3)
-        try rgb.withUnsafeMutableBytes { try tiff.readPage(pageIndex(t: ti, c: ci / 3, z: zi), into: $0.baseAddress!) }
+        try rgb.withUnsafeMutableBytes { try readStored(pageIndex(t: ti, c: ci / 3, z: zi), into: $0.baseAddress!) }
         let out = destination.assumingMemoryBound(to: UInt8.self)
         for i in 0..<(x * y) { out[i] = rgb[3 * i + colour] }
+    }
+
+    /// Read the page or the stored plane at place `index` into `destination`, whichever way the file keeps its planes.
+    private func readStored(_ index: Int, into destination: UnsafeMutableRawPointer) throws {
+        if storedPlanes {
+            try tiff.readStoredPlane(index, into: destination)
+        } else {
+            try tiff.readPage(index, into: destination)
+        }
     }
 }

@@ -1,9 +1,10 @@
 import Foundation
 
-/// How a viewer shows one channel: the colour of each value and the values that span the colours.
+/// This describes how a viewer shows one channel. It holds the colour of each level and the values that the lowest and
+/// the highest level stand for.
 public struct ChannelDisplay: Equatable, Sendable {
-    /// The colour table. It holds 256 colours from the lowest value to the highest, stored as red, green and blue of
-    /// each colour next to each other, so it is 768 bytes long.
+    /// The colour table. It holds 256 colours from the lowest value to the highest. The red, green and blue of each
+    /// colour sit next to each other, and the table is 768 bytes long.
     public var lut: [UInt8]
     /// The value shown with the first colour and the value shown with the last colour. Values outside the range take
     /// the nearest end colour. Nil means that the export sets the brightness automatically.
@@ -15,8 +16,9 @@ public struct ChannelDisplay: Equatable, Sendable {
         self.range = range
     }
 
-    /// A colour table that runs in a straight line from black to the colour (red, green, blue), as Fiji's Green or
-    /// Magenta tables do.
+    /// Return a colour table that runs in a straight line from black to the colour (red, green, blue), as the Green and
+    /// Magenta tables of Fiji do. Each of red, green and blue runs from 0 to 255. A larger value gives more of that
+    /// colour at the top of the table, and 0 leaves the colour out. A range of nil lets the export set the brightness.
     public static func ramp(red: UInt8, green: UInt8, blue: UInt8, range: ClosedRange<Double>? = nil) -> ChannelDisplay {
         var lut = [UInt8](repeating: 0, count: 768)
         for i in 0..<256 {
@@ -30,6 +32,99 @@ public struct ChannelDisplay: Equatable, Sendable {
 
     /// The gray table from black to white, which shows a channel that has no colour of its own.
     public static let gray = ramp(red: 255, green: 255, blue: 255)
+
+    /// The colours that the guesses below choose from, as red, green and blue.
+    static let red: (UInt8, UInt8, UInt8) = (255, 0, 0), green: (UInt8, UInt8, UInt8) = (0, 255, 0)
+    static let blue: (UInt8, UInt8, UInt8) = (0, 0, 255), cyan: (UInt8, UInt8, UInt8) = (0, 255, 255)
+    static let magenta: (UInt8, UInt8, UInt8) = (255, 0, 255), yellow: (UInt8, UInt8, UInt8) = (255, 255, 0)
+    static let white: (UInt8, UInt8, UInt8) = (255, 255, 255)
+
+    /// The names of transmitted light channels, which show the sample without a dye and stay gray. A name counts when
+    /// one of its words, split at anything that is not a letter or a digit, is one of these.
+    static let transmittedWords: Set<String> = ["td", "bf", "brightfield", "dic", "trans", "transmitted", "phase", "tl",
+                                                "pmt-t", "dodt"]
+    /// Parts of dye and protein names and the colour that microscopists show them in. The name of a channel is
+    /// written in lower case without spaces and other marks, and the first part found in it decides. Longer parts come
+    /// before shorter ones that they contain, such as cy5 before cy.
+    static let dyeColours: [(String, (UInt8, UInt8, UInt8))] = [
+        ("dapi", blue), ("hoechst", blue), ("bfp", blue), ("alexa405", blue), ("af405", blue),
+        ("cfp", cyan), ("cerulean", cyan), ("turquoise", cyan),
+        ("yfp", yellow), ("venus", yellow), ("citrine", yellow),
+        ("gfp", green), ("fitc", green), ("alexa488", green), ("af488", green), ("neongreen", green), ("cy2", green),
+        ("cy55", magenta), ("cy5", magenta), ("cy7", magenta), ("alexa647", magenta), ("af647", magenta),
+        ("farred", magenta), ("irfp", magenta),
+        ("rfp", red), ("cherry", red), ("tomato", red), ("scarlet", red), ("tritc", red), ("cy3", red),
+        ("texasred", red), ("alexa568", red), ("alexa594", red), ("af568", red), ("af594", red), ("dsred", red),
+        ("ruby", red), ("kate", red),
+    ]
+    /// The colours that Fiji gives channels without a colour, in the order of the channels.
+    static let fijiOrder = [red, green, blue, white, cyan, magenta, yellow]
+
+    /// Return whether the channel `name` holds transmitted light, such as brightfield or DIC.
+    public static func isTransmitted(_ name: String) -> Bool {
+        let words = name.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "-" })
+        return words.contains { transmittedWords.contains(String($0)) }
+    }
+
+    /// Return the colour of a channel from the wavelength of the laser or light that excites it, in nanometres. The
+    /// usual laser lines fall in the middle of each band. 405 nm gives blue, 445 nm cyan, 488 nm green, 514 nm yellow,
+    /// 561 nm red and 640 nm magenta, which stands for the far red that the eye cannot see.
+    static func colour(excitation nm: Double) -> (UInt8, UInt8, UInt8) {
+        switch nm {
+        case ..<430: return blue
+        case ..<470: return cyan
+        case ..<500: return green
+        case ..<530: return yellow
+        case ..<600: return red
+        default: return magenta
+        }
+    }
+
+    /// Return the colour of a channel from the wavelength of the light it gives off, in nanometres. Each band holds
+    /// the light of the usual dyes of that colour, such as 460 nm for DAPI, 510 nm for GFP, 610 nm for mCherry and
+    /// 670 nm for Cy5.
+    static func colour(emission nm: Double) -> (UInt8, UInt8, UInt8) {
+        switch nm {
+        case ..<470: return blue
+        case ..<500: return cyan
+        case ..<560: return green
+        case ..<580: return yellow
+        case ..<650: return red
+        default: return magenta
+        }
+    }
+
+    /// Return a colour table for each channel of a file that stores no colours, chosen the way a microscopist would.
+    ///
+    /// `names` holds the channel names. `excitations` and `emissions` hold the wavelengths of each channel in
+    /// nanometres, and nil where they are not known. Each channel takes the first colour that one of these gives.
+    /// A transmitted light channel is gray. A wavelength of excitation, then one of emission, then a known dye or
+    /// protein in the name gives its colour. Any other channel takes the next colour of Fiji's order of red, green,
+    /// blue and gray, counted among the channels that reach this step. A file with only one channel stays gray when
+    /// nothing else decides, as Fiji shows it.
+    public static func guessed(names: [String], excitations: [Double?]?, emissions: [Double?]?) -> [ChannelDisplay] {
+        var next = 0
+        return names.indices.map { ci in
+            let name = names[ci]
+            let compact = name.lowercased().filter { $0.isLetter || $0.isNumber }
+            let colour: (UInt8, UInt8, UInt8)
+            if isTransmitted(name) {
+                colour = white
+            } else if let list = excitations, ci < list.count, let nm = list[ci] {
+                colour = Self.colour(excitation: nm)
+            } else if let list = emissions, ci < list.count, let nm = list[ci] {
+                colour = Self.colour(emission: nm)
+            } else if let dye = dyeColours.first(where: { compact.contains($0.0) }) {
+                colour = dye.1
+            } else if names.count == 1 {
+                colour = white
+            } else {
+                colour = fijiOrder[next % fijiOrder.count]
+                next += 1
+            }
+            return ramp(red: colour.0, green: colour.1, blue: colour.2)
+        }
+    }
 
     /// The last colour of the table, which is the colour of the brightest value.
     public var endColour: (red: UInt8, green: UInt8, blue: UInt8) { (lut[765], lut[766], lut[767]) }
@@ -76,7 +171,7 @@ public struct Overlay: Equatable, Sendable {
         case outline([OverlayPathStep])
         /// Text inside a box. Each line of the text starts at the left of the box, at its centre or at its right
         /// for a justification of 0, 1 or 2. The angle turns the text about the top left corner of the box, in
-        /// degrees counter-clockwise.
+        /// degrees anticlockwise as the image is seen. An angle of 0 leaves the text level.
         case text(String, box: OverlayRect, font: String, size: Double, bold: Bool, italic: Bool, justification: Int,
                   angle: Double)
     }
@@ -177,7 +272,7 @@ public struct ImageJExtras: Sendable {
 
 /// A decoder for the binary format of Fiji .roi files, which Fiji also uses for each overlay in a TIFF file.
 ///
-/// The numbers are always big-endian. The layout follows ij.io.RoiDecoder.
+/// Every number is stored with its most significant byte first. The layout follows ij.io.RoiDecoder.
 public enum ImageJROI {
     /// Return the overlay and its position in a stack that is not a hyperstack, counted from 1 with 0 meaning every
     /// image. Return nil for a kind of overlay that is not drawn, such as an image pasted onto the image.
@@ -198,7 +293,7 @@ public enum ImageJROI {
         let subtype = u16(48)
         let subPixel = version >= 222 && options & 128 != 0
         var n = u16(16)
-        // Outlines with more than 65535 points store the count as a 32-bit number in the place of the line ends.
+        // Outlines with more than 65535 points store the count as a number of 4 bytes in the place of the line ends.
         if n == 0 && type != 1 && type != 2 && type != 3 && safe(18, 4) { n = max(0, i32(18)) }
         let strokeArgb = UInt32(bitPattern: Int32(truncatingIfNeeded: i32(40)))
         let fillArgb = UInt32(bitPattern: Int32(truncatingIfNeeded: i32(44)))
@@ -223,8 +318,8 @@ public enum ImageJROI {
             box = OverlayRect(x: f32(18), y: f32(22), width: f32(26), height: f32(30))
         }
 
-        // Read the points of an outline. Whole-pixel points are stored relative to the box, and points exact to a
-        // fraction of a pixel are stored after them as absolute positions.
+        // Read the points of an outline. Points on whole pixels are stored relative to the box. Points exact to a
+        // fraction of a pixel are stored after them as positions in the image.
         func points() -> [OverlayPoint]? {
             if subPixel {
                 let base = 64 + 4 * n
@@ -235,6 +330,7 @@ public enum ImageJROI {
             return (0..<n).map { OverlayPoint(x: left + Double(i16(64 + 2 * $0)), y: top + Double(i16(64 + 2 * n + 2 * $0))) }
         }
 
+        // Turn the type and the subtype into a shape. Text and pictures are subtypes of the rectangle type.
         let shape: Overlay.Shape
         if shapeSize > 0 {
             // A composite shape stores its outline as a list of steps, each a step type followed by its points.
@@ -246,8 +342,8 @@ public enum ImageJROI {
                 // A text overlay stores its font, style and text after the header.
                 guard let t = text(r, box: box, version: version) else { return nil }
                 shape = t
-            case (1, 3):
-                // An image pasted onto the image is not drawn.
+            case (1, 4):
+                // A picture pasted onto the image is not drawn.
                 return nil
             case (1, _):
                 shape = .rectangle(box, cornerDiameter: Double(u16(54)))
@@ -268,6 +364,7 @@ public enum ImageJROI {
                 guard let p = points() else { return nil }
                 shape = .path(p, closed: false)
             case (10, _):
+                // A point overlay holds single points.
                 guard let p = points() else { return nil }
                 shape = .points(p)
             default:
@@ -290,10 +387,11 @@ public enum ImageJROI {
         let nameLength = Int(r.u32(at: 72)), textLength = Int(r.u32(at: 76))
         let nameStart = 80, textStart = 80 + 2 * nameLength
         guard nameLength >= 0, textLength >= 0, textStart + 2 * textLength <= b.count else { return nil }
-        // The font name and the text are stored as 16-bit characters.
+        // The font name and the text are stored as characters of 2 bytes each.
         func chars(_ start: Int, _ count: Int) -> String {
             String(decoding: (0..<count).map { r.u16(at: start + 2 * $0) }, as: UTF16.self)
         }
+        // Files from version 225 on store the angle after the text.
         let angleAt = textStart + 2 * textLength
         let angle = version >= 225 && angleAt + 4 <= b.count ? Double(Float(bitPattern: r.u32(at: angleAt))) : 0
         // The lowest byte of the style holds bold (1) and italic (2). Bits 8 and 9 hold the justification.
@@ -307,6 +405,8 @@ public enum ImageJROI {
     static func outline(_ r: ByteReader, count: Int, left: Double, top: Double) -> [OverlayPathStep]? {
         guard 64 + 4 * count <= r.bytes.count else { return nil }
         let v = (0..<count).map { Double(Float(bitPattern: r.u32(at: 64 + 4 * $0))) }
+        // Walk through the steps. Each step type is followed by a known number of coordinates, and an unknown type
+        // ends the outline.
         var raw: [OverlayPathStep] = []
         var i = 0
         func p(_ k: Int) -> OverlayPoint { OverlayPoint(x: v[k], y: v[k + 1]) }
@@ -320,7 +420,8 @@ public enum ImageJROI {
             default: return raw.isEmpty ? nil : raw
             }
         }
-        // Move the outline so that its top left corner sits at (left, top).
+        // Move the outline until its top left corner sits at (left, top). The corner counts the control points of the
+        // curves, as Java does when it measures the box of an outline.
         let all = raw.flatMap { step -> [OverlayPoint] in
             switch step {
             case .move(let a), .line(let a): return [a]

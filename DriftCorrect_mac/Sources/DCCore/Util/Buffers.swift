@@ -159,6 +159,45 @@ public struct Volume: @unchecked Sendable {
         return out
     }
 
+    /// Return the smallest box that holds every sample above 0 in any channel and slice, or nil when every sample is 0.
+    /// A sample counts as above 0 when any of its bytes is not 0.
+    public func contentBox() -> PixelBox? {
+        // Mark each pixel that holds a sample other than 0 in some plane, then find the first and last marked row and
+        // column.
+        let n = planeElements, size = type.byteCount
+        var filled = [Bool](repeating: false, count: n)
+        for plane in 0..<planeCount {
+            let bytes = planePointer(plane).assumingMemoryBound(to: UInt8.self)
+            for i in 0..<n where !filled[i] {
+                for k in 0..<size where bytes[i * size + k] != 0 {
+                    filled[i] = true
+                    break
+                }
+            }
+        }
+        var top = y, bottom = -1, left = x, right = -1
+        for row in 0..<y {
+            for column in 0..<x where filled[row * x + column] {
+                top = min(top, row); bottom = max(bottom, row)
+                left = min(left, column); right = max(right, column)
+            }
+        }
+        return bottom < 0 ? nil : PixelBox(top: top, bottom: bottom, left: left, right: right)
+    }
+
+    /// Return the rows and columns of every plane that `box` holds, as a new volume.
+    public func cropped(_ box: PixelBox) -> Volume {
+        let out = Volume(c: c, z: z, y: box.height, x: box.width, type: type)
+        let size = type.byteCount, rowBytes = box.width * size
+        for plane in 0..<planeCount {
+            let from = planePointer(plane), to = out.planePointer(plane)
+            for row in 0..<box.height {
+                (to + row * rowBytes).copyMemory(from: from + ((box.top + row) * x + box.left) * size, byteCount: rowBytes)
+            }
+        }
+        return out
+    }
+
     /// Return the maximum over Z of channel `ci` as Float, as `frame[c].max(axis=0)` does in numpy.
     public func maxProjectZ(channel ci: Int) -> [Float] {
         var out = floatPlane(planeIndex(c: ci, z: 0))

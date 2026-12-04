@@ -61,8 +61,9 @@ public final class MovieFileWriter: MovieWriter {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel,
                              value: codec == .hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
-        // The file says that its colours follow BT.709, the standard for HD video, so that players turn them back
-        // into the same RGB. Gray frames look the same under any standard.
+        // Tag the file with BT.709, the standard for HD video, whose formulas turn colours into the values that video
+        // stores. Players then turn the values back into the same red, green and blue. Gray frames look the same under
+        // any standard.
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
@@ -107,10 +108,13 @@ public final class MovieFileWriter: MovieWriter {
         try encode(pb)
     }
 
-    /// Append a colour frame. Each pixel is turned into a brightness Y and two colour differences Cb and Cr by the
-    /// BT.709 standard, in the limited range that video uses. The Y weights add up to 220, the same scale as the gray
-    /// frames, so a gray pixel gets the same Y in both. The colour differences are stored once for each 2 x 2 block
-    /// of pixels, from the average colour of the pixels of the block that lie inside the image.
+    /// Append the colour frame `rgb`, which holds the red, green and blue of each pixel row by row.
+    ///
+    /// Each pixel is turned into a brightness Y and two colour differences Cb and Cr by the formulas of BT.709. Video
+    /// keeps Y between 16 and 235 and the colour differences between 16 and 240. The weights of Y add up to 220, the
+    /// same scale as the gray frames, and a gray pixel therefore gets the same Y in both. The colour differences are
+    /// stored once for each block of 2 by 2 pixels, from the average colour of the pixels of the block that lie inside
+    /// the image.
     public func append(rgb: [UInt8]) throws {
         guard rgb.count == width * height * 3 else { throw DCError("Movie frame has the wrong size") }
         let pb = try makeBuffer()
@@ -131,7 +135,7 @@ public final class MovieFileWriter: MovieWriter {
                 }
                 if encodedWidth > width { row[width] = 16 }
             }
-            // Fill the colour differences of every 2 x 2 block. The plane stores Cb and Cr next to each other.
+            // Fill the colour differences of every block of 2 by 2 pixels. The plane stores Cb and Cr next to each other.
             for by in 0..<(encodedHeight / 2) {
                 let row = cBase + by * cStride
                 for bx in 0..<(encodedWidth / 2) {

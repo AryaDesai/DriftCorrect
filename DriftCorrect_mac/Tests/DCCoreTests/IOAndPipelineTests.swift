@@ -203,4 +203,75 @@ final class IOAndPipelineTests: XCTestCase {
         for (i, bit) in bits.enumerated() where bit { out[i / 8] |= UInt8(0x80 >> (i % 8)) }
         return out
     }
+
+    /// The sizes, the time step and the time of each timepoint come out in micrometres and seconds, whatever units the
+    /// OME-XML names. A size in a unit that is not a length is left out.
+    func testOMEUnitsBecomeMicrometresAndSeconds() throws {
+        let xml = """
+        <OME><Image><Pixels DimensionOrder="XYZCT" Type="uint16" SizeX="4" SizeY="4" SizeZ="1" SizeC="1" SizeT="2" \
+        PhysicalSizeX="250" PhysicalSizeXUnit="nm" PhysicalSizeY="0.25" PhysicalSizeZ="3" PhysicalSizeZUnit="pixel" \
+        TimeIncrement="30000" TimeIncrementUnit="ms"><Channel Name="GFP"/><TiffData/>\
+        <Plane TheC="0" TheT="0" TheZ="0" DeltaT="0" DeltaTUnit="min"/>\
+        <Plane TheC="0" TheT="1" TheZ="0" DeltaT="0.5" DeltaTUnit="min"/></Pixels></Image></OME>
+        """
+        let m = OMEXML.metadata(from: try XCTUnwrap(OMEXML.parse(xml)), channelCount: 1)
+        XCTAssertEqual(m.physicalSizeX, 0.25)
+        XCTAssertEqual(m.physicalSizeY, 0.25)
+        XCTAssertNil(m.physicalSizeZ)
+        XCTAssertEqual(m.timeIncrement, 30)
+        XCTAssertEqual(m.timeOffsets, [0, 30])
+        // Fiji writes the micro sign escaped, and names minutes as min.
+        XCTAssertEqual(Units.micrometres("\\u00B5m"), 1)
+        XCTAssertEqual(Units.seconds("min"), 60)
+        XCTAssertNil(Units.micrometres("pixel"))
+    }
+
+    /// A file that stores 0 between frames gets the median gap between its frame times. Joined files keep their frame
+    /// times, and each later file starts one measured step after the file before it.
+    func testTimeStepIsMeasuredFromTheFrameTimes() throws {
+        var urls: [URL] = []
+        for (name, times) in [("a.ome.tif", [0.0, 47, 95]), ("b.ome.tif", [0.5, 47.5, 94.5])] {
+            var meta = ImageMetadata.standard(channelNames: ["GFP"], voxel: VoxelSize(x: 1, y: 1, z: 1), period: 0)
+            meta.timeOffsets = times
+            let url = tmp.appendingPathComponent(name)
+            let w = try OMETIFFWriter(url: url, t: 3, c: 1, z: 2, y: 8, x: 8, type: .uint16, metadata: meta)
+            for _ in 0..<3 { try w.writeVolume(Volume(c: 1, z: 2, y: 8, x: 8, type: .uint16)) }
+            try w.finish()
+            urls.append(url)
+        }
+        let first = try TIFFStack(url: urls[0]).metadata
+        XCTAssertEqual(first.timeIncrement, 0)
+        XCTAssertEqual(first.timeStep, 47.5)
+        // The second file starts 47.5 s after the last timepoint of the first, which is at 95 s.
+        let joined = tmp.appendingPathComponent("joined.ome.tif")
+        try TIFFConcat.concatenate(urls, to: joined, context: .silent())
+        let m = try TIFFStack(url: joined).metadata
+        XCTAssertEqual(m.timeOffsets, [0, 47, 95, 142.5, 189.5, 236.5])
+        XCTAssertEqual(m.timeStep, 47)
+        // A stored time between frames above 0 is used as it is.
+        var stored = first
+        stored.timeIncrement = 95
+        XCTAssertEqual(stored.timeStep, 95)
+    }
+
+    /// A file without colours gets them from its wavelengths, then from its channel names, then in Fiji's order. A
+    /// transmitted light channel stays gray. The wavelengths are written into OME-XML and read back.
+    func testColoursAreChosenWhenTheFileStoresNone() throws {
+        func ends(_ d: [ChannelDisplay]) -> [[UInt8]] { d.map { [$0.endColour.red, $0.endColour.green, $0.endColour.blue] } }
+        XCTAssertEqual(ends(ChannelDisplay.guessed(names: ["GFP", "RFP", "Cy5", "TD"], excitations: nil, emissions: nil)),
+                       [[0, 255, 0], [255, 0, 0], [255, 0, 255], [255, 255, 255]])
+        // The excitation decides before the name, and channels with neither take Fiji's order.
+        XCTAssertEqual(ends(ChannelDisplay.guessed(names: ["GFP", "a", "b"], excitations: [405, nil, nil], emissions: nil)),
+                       [[0, 0, 255], [255, 0, 0], [0, 255, 0]])
+        // One channel without anything to decide stays gray.
+        XCTAssertEqual(ends(ChannelDisplay.guessed(names: ["ch0"], excitations: nil, emissions: nil)), [[255, 255, 255]])
+
+        var m = ImageMetadata(channelNames: ["GFP", "TD"])
+        m.excitationWavelengths = [488, nil]
+        m.emissionWavelengths = [499, nil]
+        let xml = OMEXML.build(t: 1, c: 2, z: 1, y: 4, x: 4, type: .uint16, metadata: m)
+        let back = OMEXML.metadata(from: try XCTUnwrap(OMEXML.parse(xml)), channelCount: 2)
+        XCTAssertEqual(back.excitationWavelengths, [488, nil])
+        XCTAssertEqual(back.emissionWavelengths, [499, nil])
+    }
 }

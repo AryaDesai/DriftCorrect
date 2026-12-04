@@ -22,6 +22,13 @@ public struct TIFFPage: Sendable {
     public var colorMap: [UInt16] = []
     /// How the values are turned into colours (tag 262). 3 means that the colour table of tag 320 is used.
     public var photometric: Int = 1
+    /// The number of pixels in one resolution unit along x and along y (tags 282 and 283). They are nil when the page
+    /// does not store them. Fiji stores the pixels in one unit of its calibration here, such as pixels per micron.
+    public var xResolution: Double?
+    public var yResolution: Double?
+    /// The resolution unit (tag 296). 1 means no unit, which Fiji writes and explains in its description. 2 means
+    /// inches and 3 means centimetres. TIFF takes inches when the tag is missing.
+    public var resolutionUnit: Int = 2
 
     public var sampleType: SampleType? { SampleType(bitsPerSample: bitsPerSample, sampleFormat: sampleFormat) }
     public var decodedByteCount: Int { width * height * samplesPerPixel * max(1, bitsPerSample / 8) }
@@ -136,6 +143,14 @@ public final class TIFFFile: @unchecked Sendable {
                 case 50838: page.imageJMetadataCounts = ints().map { Int($0) }
                 case 320: page.colorMap = ints().map { UInt16(truncatingIfNeeded: $0) }
                 case 262: page.photometric = Int(ints().first ?? 1)
+                case 282, 283:
+                    // A resolution is a fraction of two whole numbers of 4 bytes each. A zero below the line means that
+                    // no resolution is stored.
+                    guard type == 5, valueBytes.bytes.count >= 8 else { break }
+                    let top = Double(valueBytes.u32(at: 0)), bottom = Double(valueBytes.u32(at: 4))
+                    let resolution: Double? = bottom > 0 && top > 0 ? top / bottom : nil
+                    if tag == 282 { page.xResolution = resolution } else { page.yResolution = resolution }
+                case 296: page.resolutionUnit = Int(ints().first ?? 2)
                 default: break
                 }
             }
@@ -178,8 +193,8 @@ public final class TIFFFile: @unchecked Sendable {
     public func readPage(_ index: Int, into destination: UnsafeMutableRawPointer) throws {
         let page = pages[index]
         guard !page.isTiled else { throw DCError("Tiled TIFF pages are not supported (\(url.lastPathComponent))") }
-        // A page holds one gray value per pixel, or three 8-bit values (red, green, blue) stored next to each other,
-        // which is how Fiji saves an RGB image.
+        // A page holds one gray value for each pixel, or three values of one byte each (red, green, blue) stored next
+        // to each other, which is how Fiji saves a colour image.
         let spp = page.samplesPerPixel
         guard spp == 1 || (spp == 3 && page.bitsPerSample == 8 && page.planarConfig == 1) else {
             throw DCError("Only gray TIFF pages and 8-bit RGB pages with interleaved samples are supported (\(url.lastPathComponent))")
@@ -236,6 +251,24 @@ public final class TIFFFile: @unchecked Sendable {
         }
     }
 
+    /// Decode plane `index` of a file that stores its planes one after another behind the first page, counted from 0.
+    ///
+    /// Fiji saves a stack larger than 4 GB this way, because a plain TIFF cannot point to pages beyond 4 GB. The file
+    /// then has only one page. The planes start where the pixels of that page start, and each one is as large as that
+    /// page. `destination` must hold `pages[0].decodedByteCount` bytes.
+    public func readStoredPlane(_ index: Int, into destination: UnsafeMutableRawPointer) throws {
+        let page = pages[0]
+        guard let type = page.sampleType, page.compression == 1, !page.isTiled, let start = page.stripOffsets.first else {
+            throw DCError("Only uncompressed planes can be read one after another (\(url.lastPathComponent))")
+        }
+        // Read the bytes of the plane, then turn the values into the byte order of this computer.
+        let bytes = page.decodedByteCount
+        try file.read(at: start + UInt64(index) * UInt64(bytes), count: bytes, into: destination)
+        if bigEndian && type.byteCount > 1 {
+            TIFFFile.byteSwap(destination, count: page.width * page.height * page.samplesPerPixel, width: type.byteCount)
+        }
+    }
+
     /// Read the raw stored bytes of an uncompressed page. The concatenation uses this to copy pages unchanged.
     public func readRawUncompressed(_ index: Int, into destination: UnsafeMutableRawPointer) throws -> Bool {
         let page = pages[index]
@@ -255,7 +288,7 @@ public final class TIFFFile: @unchecked Sendable {
     }
 
     /// Undo the horizontal differencing of a page. Each value was stored as its difference from the same sample of
-    /// the pixel to its left, so with `samples` values per pixel the value `samples` places earlier is added back.
+    /// the pixel to its left. With `samples` values for each pixel, the value `samples` places earlier is added back.
     static func undoHorizontalDifferencing(_ p: UnsafeMutableRawPointer, width: Int, height: Int, samples: Int,
                                            type: SampleType) {
         let n = width * samples

@@ -35,7 +35,8 @@ public struct AlignResult {
     public var outputDirectory: URL
     public var tiffs: [URL] = []
     public var movies: [URL] = []
-    /// `transforms[p][i]` places a written timepoint of embryo `p` in the output, before the canvas padding. `i`
+    /// `transforms[p][i]` places a written timepoint of embryo `p` in the output, before the canvas padding and the
+    /// crop to the image. `i`
     /// counts the timepoints that are written. `shifts[p][i]` holds how far the same transform moves the frame centre.
     /// With the mask centre method it is the shift itself.
     public var shifts: [[(dy: Double, dx: Double)]] = []
@@ -170,8 +171,12 @@ public final class AlignPipeline {
         // The shift of each kept timepoint. The mask centre method measures it in pass 1, and image matching fills
         // it in from the transforms after pass 1.
         var shifts = [[(dy: Double, dx: Double)]](repeating: [], count: P)
+        // The pixels above 0 of each kept timepoint. The output keeps only the part of the canvas that they reach.
+        var boxes = [[PixelBox?]](repeating: [], count: P)
         struct Item {
             var frame: Volume
+            /// The smallest box that holds every pixel above 0, which is nil for a frame that is 0 everywhere.
+            var box: PixelBox?
             var detection: Detection.Result?
             var gray: [[UInt8]]
             /// The image prepared for matching. It is nil with the mask centre method, which does not match images.
@@ -203,7 +208,7 @@ public final class AlignPipeline {
                         xy = XYMatch.prepare(try self.backend.maxProjectZ(frame, channel: xyChannel))
                     }
                     cache.put(p * T + t, frame)
-                    return Item(frame: frame, detection: detection, gray: gray, xy: xy)
+                    return Item(frame: frame, box: frame.contentBox(), detection: detection, gray: gray, xy: xy)
                 }, consume: { t, item in
                     // The xy movement of this timepoint. `step` moves it onto the last kept timepoint.
                     var step = Rigid.identity
@@ -247,6 +252,7 @@ public final class AlignPipeline {
                     // A dropped timepoint is not stored, so the next timepoint is matched to the last kept one.
                     if keep {
                         toFirst = onFirst
+                        boxes[p].append(item.box)
                         if let current = item.xy {
                             previous = (current, item.detection?.mask)
                             steps[p].append(step)
@@ -301,8 +307,17 @@ public final class AlignPipeline {
             if options.enlargeCanvas { pad = Padding.covering(transforms: transforms.flatMap { $0 }, width: src.x, height: src.y) }
         }
         ctx.log("\nCanvas padding:  top=\(pad.top)  bottom=\(pad.bottom)  left=\(pad.left)  right=\(pad.right)")
-        let Y = src.y + pad.top + pad.bottom, X = src.x + pad.left + pad.right
-        ctx.log("  Expanded canvas: Y=\(Y)  X=\(X)")
+        ctx.log("  Expanded canvas: Y=\(src.y + pad.top + pad.bottom)  X=\(src.x + pad.left + pad.right)")
+        // Keep only the part of the canvas that the pixels above 0 of some kept timepoint reach. The rows and columns
+        // that are 0 in every output frame are cut off. These are the black borders that an earlier alignment added
+        // and that this one moved along with the image.
+        let crop = PixelBox.reached(boxes: boxes.flatMap { $0 }, transforms: transforms.flatMap { $0 }, pad: pad,
+                                    width: src.x + pad.left + pad.right, height: src.y + pad.top + pad.bottom)
+        let cropped = crop.width != src.x + pad.left + pad.right || crop.height != src.y + pad.top + pad.bottom
+        let Y = crop.height, X = crop.width
+        if cropped {
+            ctx.log("  Cropped to the image: rows \(crop.top) to \(crop.bottom), columns \(crop.left) to \(crop.right), Y=\(Y)  X=\(X)")
+        }
 
         // Work out the z shift of every timepoint in whole slices, for each embryo. When the canvas is not
         // enlarged, slices that leave the stack are dropped.
@@ -337,6 +352,7 @@ public final class AlignPipeline {
                     let s = shifts[p][index]
                     var out = centred ? try self.backend.shift(frame, pad: pad, dy: s.dy, dx: s.dx)
                                       : try self.backend.warp(frame, pad: pad, transform: transforms[p][index])
+                    if cropped { out = out.cropped(crop) }
                     var gray: [[UInt8]] = []
                     if aligned != nil { gray = ChannelMovies.grayFrames(try self.backend.maxProjectAll(out)) }
                     // Move whole slices and leave the gaps empty. The movie frames are made before this step

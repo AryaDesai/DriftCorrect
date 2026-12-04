@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 
 from useful_functions import (
-    ND2Reader, concatenate_tifs, log, ome_metadata, ordered_map, pipeline_width, progress, save_ome_tiff,
+    ND2Reader, concatenate_tifs, log, ome_metadata, ordered_map, pipeline_width, plane_times, progress, save_ome_tiff,
 )
 
 
@@ -81,8 +81,12 @@ def convert_file(nd2_path, output_dir, positions, parallel, file_label):
             def writer(p):
                 try:
                     out = output_dir / f"{base}_P{p}.ome.tif"
+                    # Store the time at which every timepoint was taken as the DeltaT of its planes.
+                    metadata = ome_metadata(reader.channel_names[:C], reader.vox, reader.period_s, reader.displays,
+                                            reader.excitations, reader.emissions)
+                    metadata["Plane"] = plane_times(reader.timepoint_times[p], C * Z)
                     save_ome_tiff(out, frames(p), None, None, None, shape=(T, C, Z, Y, X), dtype=reader.dtype,
-                                  metadata=ome_metadata(reader.channel_names[:C], reader.vox, reader.period_s))
+                                  metadata=metadata)
                 except BaseException as e:
                     errors.append(e)
                     for c in conds.values():

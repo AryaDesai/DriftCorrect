@@ -53,8 +53,13 @@ public final class ND2File: @unchecked Sendable {
     public private(set) var attributes: Attributes
     public private(set) var loops: [Loop] = []
     public private(set) var channelNames: [String] = []
-    /// The display colour of each channel, as NIS-Elements set it. It is nil when the file stores no colours.
+    /// The display colour of each channel, as NIS-Elements set it. A channel without a colour gets the colour that
+    /// its wavelengths or its name suggest.
     public private(set) var channelDisplays: [ChannelDisplay]?
+    /// The wavelength of the light that excites each channel and of the light it gives off, in nanometres, as NIS
+    /// records them for the dye or the filters. An entry is nil for a channel without one, such as transmitted light.
+    public private(set) var excitationWavelengths: [Double?] = []
+    public private(set) var emissionWavelengths: [Double?] = []
     public private(set) var voxelSize = VoxelSize(x: 1, y: 1, z: 1)
     /// The `periodMs / 1000` of the first TimeLoop, as `load_nd2` computes it.
     public private(set) var periodSeconds: Double?
@@ -71,6 +76,9 @@ public final class ND2File: @unchecked Sendable {
     /// The stage z position of every stored frame in micrometres, by sequence index. It comes from the
     /// `CustomData|Z!` chunk and is nil when the file has none.
     public private(set) var stageZBySequence: [Double]?
+    /// The time at which the first slice of every timepoint was taken, in seconds from the start of the acquisition,
+    /// indexed by position and then by timepoint. It is nil when a frame of the file is missing.
+    public private(set) var timepointTimes: [[Double]]?
 
     public init(url: URL) throws {
         self.url = url
@@ -145,14 +153,22 @@ public final class ND2File: @unchecked Sendable {
         if channelNames.count < channelCount {
             channelNames += (channelNames.count..<channelCount).map { "ch\($0)" }
         }
+        // Read the wavelengths of each channel as the nd2 package does. They come from the dye that NIS knows for the
+        // channel, or else from the first filter of its light path.
+        for (i, plane) in rawPlanes.values.enumerated() {
+            let (excitation, emission) = ND2File.wavelengths(plane, component: i)
+            excitationWavelengths.append(excitation)
+            emissionWavelengths.append(emission)
+        }
         // The colour of each channel is uiColor, which holds red in the lowest byte, then green, then blue. A channel
-        // without it is gray. The brightness is set by the export, because the file does not store a display range.
+        // without it gets the colour that its wavelengths or name suggest. The brightness is set by the export, because
+        // the file does not store a display range.
         let colours = rawPlanes.values.map { $0["uiColor"]?.int }
-        if colours.contains(where: { $0 != nil }) {
-            channelDisplays = (0..<channelCount).map { ci in
-                guard ci < colours.count, let v = colours[ci] else { return .gray }
-                return .ramp(red: UInt8(v & 255), green: UInt8(v >> 8 & 255), blue: UInt8(v >> 16 & 255))
-            }
+        let guesses = ChannelDisplay.guessed(names: Array(channelNames.prefix(channelCount)),
+                                             excitations: excitationWavelengths, emissions: emissionWavelengths)
+        channelDisplays = (0..<channelCount).map { ci in
+            guard ci < colours.count, let v = colours[ci] else { return guesses[ci] }
+            return .ramp(red: UInt8(v & 255), green: UInt8(v >> 8 & 255), blue: UInt8(v >> 16 & 255))
         }
 
         // The voxel size is channels[0].volume.axesCalibration.
@@ -199,6 +215,21 @@ public final class ND2File: @unchecked Sendable {
             let r = ByteReader(data)
             stageZBySequence = (0..<data.count / 8).map { r.f64(at: $0 * 8) }
         }
+
+        // Read the time of the first slice of every timepoint. NIS stores the time of each frame in milliseconds as a
+        // little endian 64 bit float in the first 8 bytes of the frame chunk, before the pixels. A file with a missing
+        // frame keeps no times, because the times of the other frames would not line up with the timepoints.
+        var times: [[Double]] = []
+        for p in 0..<sizeP {
+            var row: [Double] = []
+            for t in 0..<sizeT {
+                guard let offset = frameChunkOffsets[sequenceIndex(t: t, p: p, z: 0)] else { break }
+                let (dataStart, _) = try chunkData(at: offset)
+                row.append(ByteReader(try file.read(at: dataStart, count: 8)).f64(at: 0) / 1000)
+            }
+            times.append(row)
+        }
+        if times.allSatisfy({ $0.count == sizeT }) { timepointTimes = times }
     }
 
     /// Return the stage z position of the first slice of every timepoint of position `p`, and the z step from one
@@ -219,9 +250,10 @@ public final class ND2File: @unchecked Sendable {
         return (z0, step)
     }
 
-    /// Return the metadata of position `p`, including its stage z positions.
+    /// Return the metadata of position `p`, including its stage z positions and the times of its timepoints.
     public func metadata(position p: Int) -> ImageMetadata {
         var m = metadata
+        m.timeOffsets = timepointTimes?[p]
         if let s = stagePositions(p: p) {
             m.stageZ = s.z
             m.stageZStep = s.step
@@ -363,6 +395,33 @@ public final class ND2File: @unchecked Sendable {
         return Loop(type: .timeLoop, count: count, periodMs: pars["dPeriod"]?.double)
     }
 
+    /// Return the wavelength that excites the channel of the picture plane `plane` and the wavelength it gives off,
+    /// in nanometres, the way the nd2 package reads them. `component` is the place of the plane in the file.
+    ///
+    /// Each wavelength is the peak of the spectrum of the dye that NIS knows for the channel. Without a dye, the
+    /// excitation comes from the first filter of the light path, where a filter with one laser line for each channel
+    /// gives the line of this channel. The emission comes from the same filter. A wavelength of 0 or less is nil.
+    static func wavelengths(_ plane: CLXValue, component: Int) -> (excitation: Double?, emission: Double?) {
+        let probe = plane["pFluorescentProbe"]?.dict
+        let filter = plane["pFilterPath"]?["m_pFilter"]?.dict?.values.first?.dict
+        // Return the wavelength of the highest point of a spectrum, whose points hold a height and a wavelength.
+        func peak(_ spectrum: CLXValue?) -> Double? {
+            let points = spectrum?["pPoint"]?.dict?.values ?? []
+            let best = points.max { ($0["dTValue"]?.double ?? 0) < ($1["dTValue"]?.double ?? 0) }
+            return best?["dWavelength"]?.double.flatMap { $0 > 0 ? $0 : nil }
+        }
+        var excitation = peak(probe?["m_ExcitationSpectrum"])
+        if excitation == nil, let spectrum = filter?["m_ExcitationSpectrum"] {
+            let points = spectrum["pPoint"]?.dict?.values ?? []
+            if (spectrum["uiCount"]?.int ?? 0) > 1, points.allSatisfy({ $0["eType"]?.int == 4 }) {
+                excitation = spectrum["pPoint"]?["Point\(component)"]?["dWavelength"]?.double.flatMap { $0 > 0 ? $0 : nil }
+            }
+            if excitation == nil { excitation = peak(spectrum) }
+        }
+        let emission = peak(probe?["m_EmissionSpectrum"]) ?? peak(filter?["m_EmissionSpectrum"])
+        return (excitation, emission)
+    }
+
     static func boolList(_ v: CLXValue?) -> [Bool] {
         guard let v = v else { return [] }
         switch v {
@@ -479,6 +538,9 @@ public final class ND2File: @unchecked Sendable {
     public var metadata: ImageMetadata {
         var m = ImageMetadata.standard(channelNames: channelNames, voxel: voxelSize, period: periodSeconds)
         m.channelDisplays = channelDisplays
+        // Keep the wavelengths when any channel records one.
+        if excitationWavelengths.contains(where: { $0 != nil }) { m.excitationWavelengths = excitationWavelengths }
+        if emissionWavelengths.contains(where: { $0 != nil }) { m.emissionWavelengths = emissionWavelengths }
         return m
     }
 }
