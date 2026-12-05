@@ -13,7 +13,7 @@ struct DC: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "dc",
         abstract: "Embryo drift-correction tools (Apple silicon).",
-        subcommands: [Convert.self, Align.self, CorrectZ.self, Export.self, Accuracy.self, ND2Info.self, Bench.self])
+        subcommands: [Convert.self, Align.self, CorrectZ.self, Export.self, Accuracy.self, TrackBox.self, ND2Info.self, Bench.self])
 }
 
 struct BackendOption: ParsableArguments {
@@ -385,6 +385,126 @@ struct Accuracy: ParsableCommand {
         let start = Date()
         try AccuracyCheck.run(options: o, backend: backend.make(), context: consoleContext())
         print(String(format: "Finished in %.1f s", Date().timeIntervalSince(start)))
+    }
+}
+
+/// A rotated box in pixels. The centre is counted from the centre of the top left pixel, and a positive angle turns
+/// the box clockwise on screen, as `Rigid` does.
+struct RotatedBox {
+    var cx: Double, cy: Double, width: Double, height: Double, angle: Double
+
+    /// Return the pixels of a `width` by `height` image that lie inside the box, row by row.
+    func mask(width w: Int, height h: Int) -> [Bool] {
+        // Turn each pixel's offset from the centre into the box's own axes and compare it with the half sides.
+        let r = angle * .pi / 180, co = cos(r), si = sin(r)
+        var inside = [Bool](repeating: false, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                let dx = Double(x) - cx, dy = Double(y) - cy
+                let along = dx * co + dy * si, across = -dx * si + dy * co
+                inside[y * w + x] = abs(along) <= width / 2 && abs(across) <= height / 2
+            }
+        }
+        return inside
+    }
+
+    /// Return the box carried to the later timepoint by `step`, the transform that `XYMatch.match` returns, which
+    /// moves the later timepoint onto the earlier one. The box keeps its size.
+    func moved(by step: Rigid) -> RotatedBox {
+        let forward = step.inverse
+        let centre = forward.apply(x: cx, y: cy)
+        // Keep the angle between -180 and 180 degrees, with 180 standing for both ends.
+        var turned = (angle + forward.degrees + 180).truncatingRemainder(dividingBy: 360)
+        if turned < 0 { turned += 360 }
+        turned -= 180
+        return RotatedBox(cx: centre.x, cy: centre.y, width: width, height: height, angle: turned == -180 ? 180 : turned)
+    }
+}
+
+struct TrackBoxError: Error, CustomStringConvertible {
+    let description: String
+}
+
+struct TrackBox: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "track-box",
+        abstract: "Carry a rotated box along a list of timepoints by image matching. Prints one JSON line per timepoint.")
+
+    @Argument(help: "A TIFF or ND2 movie. The maximum over z of the chosen channel is matched.")
+    var movie: String
+
+    @Option(help: "The timepoints to visit in order, counted from 1 and separated by commas, such as 5,4,3 or 1,2,3. The box is given at the first one.")
+    var frames: String
+
+    @Option(help: "The box at the first timepoint as centre x, centre y, width, height and clockwise angle in degrees, in pixels counted from the centre of the top left pixel.")
+    var box: String
+
+    @Option(help: "The channel to match, as an index that starts at 0 (default: 0).")
+    var channel = 0
+
+    @Option(name: [.customLong("max-angle"), .customLong("max_angle")],
+            help: "The largest turn between two neighbouring timepoints that the matching looks for, in degrees (default: 10). A larger value follows steeper turns and takes longer. With 0 the matching only shifts.")
+    var maxAngle = 10.0
+
+    @Option(help: "The width in pixels of the Gaussian blur applied to each projection before matching (default: 12). A larger value hides single nuclei so the box follows the outline of the tissue. With 0 the box follows the nuclei.")
+    var sigma = 12.0
+
+    @OptionGroup var backend: BackendOption
+
+    func run() throws {
+        // Read the timepoints and the starting box.
+        let order = frames.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+        let b = box.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+        guard !order.isEmpty, order.count == frames.split(separator: ",").count else {
+            throw ValidationError("--frames must be whole numbers separated by commas")
+        }
+        guard b.count == 5, b[2] > 0, b[3] > 0 else {
+            throw ValidationError("--box must be cx,cy,width,height,angle with a positive width and height")
+        }
+        guard maxAngle >= 0, sigma >= 0 else { throw ValidationError("--max-angle and --sigma must be 0 or more") }
+        let url = URL(fileURLWithPath: movie)
+        let source: FrameSource = url.pathExtension.lowercased() == "nd2" ? try ND2Source(url: url) : try TIFFSource(url: url)
+        guard order.allSatisfy({ (1...source.t).contains($0) }) else {
+            throw ValidationError("Every timepoint in --frames must be between 1 and \(source.t)")
+        }
+        guard (0..<source.c).contains(channel) else {
+            throw ValidationError("--channel must be between 0 and \(source.c - 1)")
+        }
+        let compute = backend.make()
+
+        // Project one timepoint over z, blur it into an outline when asked, and prepare it for matching. The blur adds
+        // a small floor so that dark pixels outside the tissue still count as data.
+        func prepared(_ t: Int) throws -> XYFrame {
+            var image = try compute.maxProjectZ(try source.readFrame(t: t - 1, p: 0), channel: channel)
+            if sigma > 0 {
+                image = try compute.gaussian(image, sigma: sigma)
+                image.pixels = image.pixels.map { $0 + 1e-3 }
+            }
+            return XYMatch.prepare(image)
+        }
+
+        // Print each box as soon as it is found, so a reader sees the progress and keeps the boxes before a failure.
+        func emit(_ t: Int, _ b: RotatedBox, cost: Double) {
+            let line = String(format: "{\"frame\": %d, \"cx\": %.6f, \"cy\": %.6f, \"width\": %.6f, \"height\": %.6f, \"angle_deg\": %.6f, \"cost\": %.6f}\n",
+                              t, b.cx, b.cy, b.width, b.height, b.angle, cost)
+            FileHandle.standardOutput.write(line.data(using: .utf8)!)
+        }
+
+        // Match each timepoint with the one before it inside the current box, then carry the box along.
+        var current = RotatedBox(cx: b[0], cy: b[1], width: b[2], height: b[3], angle: b[4])
+        emit(order[0], current, cost: 0)
+        var previous = try prepared(order[0])
+        for t in order.dropFirst() {
+            let next = try prepared(t)
+            let m = XYMatch.match(previous, next, region: current.mask(width: previous.width, height: previous.height),
+                                  maximumAngle: maxAngle)
+            guard m.cost.isFinite else {
+                throw TrackBoxError(description: "No valid match at timepoint \(t). Pin a keyframe at this timepoint.")
+            }
+            current = current.moved(by: m.step)
+            emit(t, current, cost: m.cost)
+            previous = next
+        }
     }
 }
 
