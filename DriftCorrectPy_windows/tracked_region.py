@@ -1,13 +1,15 @@
-"""Regions drawn as rotated boxes at keyframes of a movie and tracked across its other frames.
+"""Regions drawn as rotated boxes or bands at keyframes of a movie and tracked across its other frames.
 
-A region holds one box per frame. Boxes pinned by hand are keyframes, and the boxes at the other frames are filled
-either by linear interpolation between keyframes or by tracking with the `track-box` command, which matches the
-image inside the box from one frame to the next. Boxes are in pixels, and the voxel sizes stored with the region turn
-them into micrometers. Frames are counted from 1.
+A region holds one box per frame. A box can carry a band, which is a line with a width placed in the box's own axes,
+so the band moves and turns with the box. A region with a band covers the band, and one without covers the box.
+Boxes pinned by hand are keyframes, and the boxes at the other frames are filled either by linear interpolation
+between keyframes or by tracking with the `track-box` command, which matches the image inside the region from one
+frame to the next. Boxes are in pixels, and the voxel sizes stored with the region turn them into micrometers. Frames
+are counted from 1.
 """
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import math
 from pathlib import Path
@@ -15,7 +17,7 @@ import subprocess
 
 import numpy as np
 
-import image_match
+from image_match import within_band
 
 
 def _wrap_angle_deg(angle_deg: float) -> float:
@@ -26,7 +28,7 @@ def _wrap_angle_deg(angle_deg: float) -> float:
 
 
 @dataclass(frozen=True)
-class BoxPose:
+class RegionShape:
     """Center, size, and clockwise rotation of a rectangular region in image pixel coordinates.
 
     `cx` and `cy` give the box center in pixels starting at 0 at the top left pixel center.
@@ -34,6 +36,11 @@ class BoxPose:
     and values less than or equal to 0 raise `ValueError`.
     `angle_deg` gives the clockwise turn of the box in degrees, where positive values turn the local x axis
     toward the downward y axis and `0.0` keeps an upright rectangle.
+    `band` gives the points of a line in the box's own axes, in pixels from the center along the box's width and
+    along its height, so the line moves and turns with the box. With at least two points, the region is the band
+    around this line instead of the box. An empty tuple makes the region the box itself.
+    `band_width` gives the width of the band in pixels. A larger value covers more tissue on both sides of the line.
+    It must be positive when `band` holds points and is ignored when `band` is empty.
     """
 
     cx: float
@@ -41,15 +48,21 @@ class BoxPose:
     width: float
     height: float
     angle_deg: float = 0.0
+    band: tuple[tuple[float, float], ...] = ()
+    band_width: float = 0.0
 
     def __post_init__(self) -> None:
         # Reject zero or negative side lengths immediately when constructing a box.
         if self.width <= 0 or self.height <= 0:
             raise ValueError(f"Box width and height must be positive, got ({self.width}, {self.height})")
+        # A band needs a line of at least two points and a positive width.
+        if self.band and (len(self.band) < 2 or self.band_width <= 0):
+            raise ValueError(f"A band needs at least two points and a positive width, got {len(self.band)} points "
+                             f"and width {self.band_width}")
 
     @classmethod
-    def from_xywh(cls, x: float, y: float, width: float, height: float, angle_deg: float = 0.0) -> "BoxPose":
-        """Build a `BoxPose` from top left corner `(x, y)` and dimensions `(width, height)` in pixels."""
+    def from_xywh(cls, x: float, y: float, width: float, height: float, angle_deg: float = 0.0) -> "RegionShape":
+        """Build a `RegionShape` from top left corner `(x, y)` and dimensions `(width, height)` in pixels."""
         # Place the center halfway across width and height from the top left corner.
         return cls(cx=x + width / 2.0, cy=y + height / 2.0, width=width, height=height, angle_deg=angle_deg)
 
@@ -77,62 +90,89 @@ class BoxPose:
         corners[:, 1] *= voxel_y_um
         return corners
 
-    def mask(self, image_height: int, image_width: int) -> np.ndarray:
-        """Return a boolean `(image_height, image_width)` mask of pixels lying inside this box."""
-        # Project pixel offsets onto the rotated box axes and compare against half side lengths.
-        yy, xx = np.mgrid[0:image_height, 0:image_width]
-        dx = xx - self.cx
-        dy = yy - self.cy
+    def band_px(self) -> np.ndarray:
+        """Return the `(x, y)` points of the band line in image pixels, one row per point."""
+        # Turn the points with the box and add the box center, as `corners_px` does with the corners.
         rad = math.radians(self.angle_deg)
         co, si = math.cos(rad), math.sin(rad)
+        local = np.array(self.band, dtype=np.float64).reshape(-1, 2)
+        x = self.cx + local[:, 0] * co - local[:, 1] * si
+        y = self.cy + local[:, 0] * si + local[:, 1] * co
+        return np.column_stack([x, y])
+
+    def contains(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        """Return a boolean array that is true where the image pixel positions `(x, y)` lie inside the region.
+
+        The region is the band when `band` holds points and the box otherwise. `x` and `y` are arrays of the same
+        shape.
+        """
+        # Inside a band means within half the band width of its line.
+        if self.band:
+            return within_band([tuple(p) for p in self.band_px()], self.band_width, x, y)
+        # Inside a box means the offset from the center, turned into the box axes, is at most half of each side.
+        rad = math.radians(self.angle_deg)
+        co, si = math.cos(rad), math.sin(rad)
+        dx, dy = x - self.cx, y - self.cy
         local_x = dx * co + dy * si
         local_y = -dx * si + dy * co
         return (np.abs(local_x) <= self.width / 2.0) & (np.abs(local_y) <= self.height / 2.0)
 
-    def moved_by_match_step(self, step_curr_to_prev: np.ndarray) -> "BoxPose":
-        """Advance this pose by inverting the `image_match` rigid matrix that maps current onto previous."""
-        # Invert the step matrix to map the box center and orientation from the earlier frame to the later one.
-        forward = np.linalg.inv(step_curr_to_prev)
-        nx, ny = image_match.apply(forward, self.cx, self.cy)
-        new_angle = _wrap_angle_deg(self.angle_deg + image_match.angle_of(forward))
-        return BoxPose(cx=float(nx), cy=float(ny), width=self.width, height=self.height, angle_deg=new_angle)
 
+def blend_shapes(shape_a: RegionShape, shape_b: RegionShape, fraction: float) -> RegionShape:
+    """Linearly interpolate center, size, shortest angle path, band points and band width between `shape_a` and
+    `shape_b`.
 
-def interpolate_poses(pose_a: BoxPose, pose_b: BoxPose, fraction: float) -> BoxPose:
-    """Linearly interpolate center, size, and shortest angle path between `pose_a` and `pose_b`.
-
-    `fraction` gives the weight on `pose_b`. `0.0` returns `pose_a`, `1.0` returns `pose_b`, and values in
-    between blend smoothly across the interval.
+    `fraction` gives the weight on `shape_b`. `0.0` returns `shape_a`, `1.0` returns `shape_b`, and values in
+    between blend smoothly across the interval. The two bands must have the same number of points, and two
+    shapes without a band give a shape without a band.
     """
     # Unwrap the angular difference onto [-180, 180] so interpolation takes the shorter turn.
-    delta_angle = _wrap_angle_deg(pose_b.angle_deg - pose_a.angle_deg)
-    return BoxPose(
-        cx=pose_a.cx + fraction * (pose_b.cx - pose_a.cx),
-        cy=pose_a.cy + fraction * (pose_b.cy - pose_a.cy),
-        width=pose_a.width + fraction * (pose_b.width - pose_a.width),
-        height=pose_a.height + fraction * (pose_b.height - pose_a.height),
-        angle_deg=_wrap_angle_deg(pose_a.angle_deg + fraction * delta_angle),
+    delta_angle = _wrap_angle_deg(shape_b.angle_deg - shape_a.angle_deg)
+    return RegionShape(
+        cx=shape_a.cx + fraction * (shape_b.cx - shape_a.cx),
+        cy=shape_a.cy + fraction * (shape_b.cy - shape_a.cy),
+        width=shape_a.width + fraction * (shape_b.width - shape_a.width),
+        height=shape_a.height + fraction * (shape_b.height - shape_a.height),
+        angle_deg=_wrap_angle_deg(shape_a.angle_deg + fraction * delta_angle),
+        band=blend_band(shape_a.band, shape_b.band, fraction),
+        band_width=shape_a.band_width + fraction * (shape_b.band_width - shape_a.band_width),
+    )
+
+
+def blend_band(
+    band_a: tuple[tuple[float, float], ...], band_b: tuple[tuple[float, float], ...], fraction: float
+) -> tuple[tuple[float, float], ...]:
+    """Move each point of `band_a` toward the matching point of `band_b` by `fraction` of the way.
+
+    `0.0` returns `band_a` and `1.0` returns `band_b`. Bands with different numbers of points raise `ValueError`,
+    because their points cannot be matched one to one.
+    """
+    # Points are matched by their order along the line.
+    if len(band_a) != len(band_b):
+        raise ValueError(f"Cannot blend bands with {len(band_a)} and {len(band_b)} points")
+    return tuple(
+        (ax + fraction * (bx - ax), ay + fraction * (by - ay)) for (ax, ay), (bx, by) in zip(band_a, band_b)
     )
 
 
 @dataclass
-class TrackedRoi:
-    """Named region tracked across a frame span `[start_frame, end_frame]` of one movie part.
+class Region:
+    """Named region tracked across a frame span `[start_frame, end_frame]` of one movie.
 
-    Frames are counted from 1. Multiple `TrackedRoi` files can be saved for one movie part under distinct `name`
+    Frames are counted from 1. Multiple `Region` files can be saved for one movie under distinct `name`
     labels.
     """
 
     name: str
-    part_id: str
+    movie: str
     voxel_x_um: float
     voxel_y_um: float
     start_frame: int
     end_frame: int
-    keyframes: dict[int, BoxPose] = field(default_factory=dict)
-    frames: dict[int, BoxPose] = field(default_factory=dict)
+    keyframes: dict[int, RegionShape] = field(default_factory=dict)
+    frames: dict[int, RegionShape] = field(default_factory=dict)
     costs: dict[int, float] = field(default_factory=dict)
-    silhouette_sigma: float = 0.0
+    blur_sigma: float = 0.0
     maximum_angle: float = 0.0
 
     def __post_init__(self) -> None:
@@ -142,110 +182,125 @@ class TrackedRoi:
         if self.voxel_x_um <= 0 or self.voxel_y_um <= 0:
             raise ValueError(f"Voxel sizes must be positive, got ({self.voxel_x_um}, {self.voxel_y_um})")
 
-    def set_keyframe(self, part_frame: int, pose: BoxPose) -> None:
-        """Pin `pose` as a manual keyframe at 1 starting `part_frame` and expand the span if needed."""
+    def set_keyframe(self, frame: int, shape: RegionShape) -> None:
+        """Pin `shape` as a manual keyframe at 1 starting `frame` and expand the span if needed."""
         # Update the active span when a keyframe is placed outside the current start or end frame.
-        if part_frame < 1:
-            raise ValueError(f"part_frame must be at least 1, got {part_frame}")
-        self.start_frame = min(self.start_frame, part_frame)
-        self.end_frame = max(self.end_frame, part_frame)
-        self.keyframes[part_frame] = pose
-        self.frames[part_frame] = pose
-        self.costs[part_frame] = 0.0
+        if frame < 1:
+            raise ValueError(f"frame must be at least 1, got {frame}")
+        # Every keyframe of a region has the same number of band points, so the bands can be blended between them.
+        # A box without a band counts as 0 points.
+        for other_frame, other in self.keyframes.items():
+            if other_frame != frame and len(other.band) != len(shape.band):
+                raise ValueError(
+                    f"The band at frame {frame} has {len(shape.band)} points, but the keyframe at frame "
+                    f"{other_frame} has {len(other.band)}. Every keyframe needs the same number of points."
+                )
+        self.start_frame = min(self.start_frame, frame)
+        self.end_frame = max(self.end_frame, frame)
+        self.keyframes[frame] = shape
+        self.frames[frame] = shape
+        self.costs[frame] = 0.0
 
-    def remove_keyframe(self, part_frame: int) -> None:
-        """Unpin the manual keyframe at `part_frame` while leaving resolved frame boxes intact."""
+    def remove_keyframe(self, frame: int) -> None:
+        """Unpin the manual keyframe at `frame` while leaving resolved frame boxes intact."""
         # Drop the keyframe entry if one exists at that frame.
-        self.keyframes.pop(part_frame, None)
+        self.keyframes.pop(frame, None)
 
     def interpolate_keyframes(self) -> None:
         """Fill `self.frames` across `[start_frame, end_frame]` by linear interpolation between keyframes."""
         # Require at least one pinned keyframe to anchor the interpolation.
-        active_kfs = sorted(f for f in self.keyframes if self.start_frame <= f <= self.end_frame)
-        if not active_kfs:
+        pinned_frames = sorted(f for f in self.keyframes if self.start_frame <= f <= self.end_frame)
+        if not pinned_frames:
             raise ValueError("Cannot interpolate without at least one keyframe inside [start_frame, end_frame]")
 
-        new_frames: dict[int, BoxPose] = {}
+        new_frames: dict[int, RegionShape] = {}
         new_costs: dict[int, float] = {}
 
-        # Clamp frames before the earliest keyframe and after the latest keyframe to the nearest keyframe pose.
-        first_kf, last_kf = active_kfs[0], active_kfs[-1]
-        for f in range(self.start_frame, first_kf):
-            new_frames[f] = self.keyframes[first_kf]
+        # Clamp frames before the earliest keyframe and after the latest keyframe to the nearest keyframe shape.
+        first_keyframe, last_keyframe = pinned_frames[0], pinned_frames[-1]
+        for f in range(self.start_frame, first_keyframe):
+            new_frames[f] = self.keyframes[first_keyframe]
             new_costs[f] = 0.0
-        for f in range(last_kf, self.end_frame + 1):
-            new_frames[f] = self.keyframes[last_kf]
+        for f in range(last_keyframe, self.end_frame + 1):
+            new_frames[f] = self.keyframes[last_keyframe]
             new_costs[f] = 0.0
 
         # Interpolate smoothly across each pair of neighbouring keyframes.
-        for kf_a, kf_b in zip(active_kfs[:-1], active_kfs[1:]):
-            pose_a, pose_b = self.keyframes[kf_a], self.keyframes[kf_b]
-            span = float(kf_b - kf_a)
-            for f in range(kf_a, kf_b + 1):
-                new_frames[f] = interpolate_poses(pose_a, pose_b, (f - kf_a) / span)
+        for keyframe_a, keyframe_b in zip(pinned_frames[:-1], pinned_frames[1:]):
+            shape_a, shape_b = self.keyframes[keyframe_a], self.keyframes[keyframe_b]
+            span = float(keyframe_b - keyframe_a)
+            for f in range(keyframe_a, keyframe_b + 1):
+                new_frames[f] = blend_shapes(shape_a, shape_b, (f - keyframe_a) / span)
                 new_costs[f] = 0.0
 
         self.frames = new_frames
         self.costs = new_costs
 
     def save(self, path: Path) -> None:
-        """Write this `TrackedRoi` to `path` as JSON with both pixel poses and micrometer corners."""
-        # Serialize keyframes and resolved per frame poses in deterministic frame order.
+        """Write this `Region` to `path` as JSON with both pixel shapes and micrometer corners."""
+        # Serialize keyframes and resolved per frame shapes in deterministic frame order.
         path.parent.mkdir(parents=True, exist_ok=True)
 
-        def pose_dict(pose: BoxPose, cost: float | None = None) -> dict[str, object]:
+        def shape_dict(shape: RegionShape, cost: float | None = None) -> dict[str, object]:
             entry: dict[str, object] = {
-                "cx_px": pose.cx,
-                "cy_px": pose.cy,
-                "width_px": pose.width,
-                "height_px": pose.height,
-                "angle_deg": pose.angle_deg,
-                "corners_um": pose.corners_um(self.voxel_x_um, self.voxel_y_um).tolist(),
+                "cx_px": shape.cx,
+                "cy_px": shape.cy,
+                "width_px": shape.width,
+                "height_px": shape.height,
+                "angle_deg": shape.angle_deg,
+                "corners_um": shape.corners_um(self.voxel_x_um, self.voxel_y_um).tolist(),
             }
+            # A band is saved by its points in the box axes and its width, both in pixels.
+            if shape.band:
+                entry["band_px"] = [list(p) for p in shape.band]
+                entry["band_width_px"] = shape.band_width
             if cost is not None:
                 entry["mismatch_cost"] = cost if math.isfinite(cost) else None
             return entry
 
         payload = {
             "name": self.name,
-            "part_id": self.part_id,
+            "movie": self.movie,
             "voxel_x_um": self.voxel_x_um,
             "voxel_y_um": self.voxel_y_um,
             "start_frame": self.start_frame,
             "end_frame": self.end_frame,
-            "silhouette_sigma": self.silhouette_sigma,
+            "blur_sigma": self.blur_sigma,
             "maximum_angle": self.maximum_angle,
-            "keyframes": {str(f): pose_dict(self.keyframes[f]) for f in sorted(self.keyframes)},
+            "keyframes": {str(f): shape_dict(self.keyframes[f]) for f in sorted(self.keyframes)},
             "frames": {
-                str(f): pose_dict(self.frames[f], self.costs.get(f, 0.0)) for f in sorted(self.frames)
+                str(f): shape_dict(self.frames[f], self.costs.get(f, 0.0)) for f in sorted(self.frames)
             },
         }
         path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
     @classmethod
-    def load(cls, path: Path) -> "TrackedRoi":
-        """Load a saved `TrackedRoi` JSON file from `path`."""
-        # Parse JSON fields back into typed BoxPose dictionaries keyed by integer part_frame.
+    def load(cls, path: Path) -> "Region":
+        """Load a saved `Region` JSON file from `path`."""
+        # Parse JSON fields back into typed RegionShape dictionaries keyed by integer frame.
         data = json.loads(path.read_text(encoding="utf-8"))
 
-        def parse_pose(item: dict[str, float]) -> BoxPose:
-            return BoxPose(
+        # A shape saved without a band, such as any shape saved before bands existed, loads as a box.
+        def parse_shape(item: dict[str, object]) -> RegionShape:
+            return RegionShape(
                 cx=float(item["cx_px"]),
                 cy=float(item["cy_px"]),
                 width=float(item["width_px"]),
                 height=float(item["height_px"]),
                 angle_deg=float(item.get("angle_deg", 0.0)),
+                band=tuple((float(x), float(y)) for x, y in item.get("band_px", [])),
+                band_width=float(item.get("band_width_px", 0.0)),
             )
 
-        keyframes = {int(k): parse_pose(v) for k, v in data["keyframes"].items()}
-        frames = {int(k): parse_pose(v) for k, v in data["frames"].items()}
+        keyframes = {int(k): parse_shape(v) for k, v in data["keyframes"].items()}
+        frames = {int(k): parse_shape(v) for k, v in data["frames"].items()}
         costs = {
             int(k): (float(v["mismatch_cost"]) if v.get("mismatch_cost") is not None else math.nan)
             for k, v in data["frames"].items()
         }
         return cls(
             name=str(data["name"]),
-            part_id=str(data["part_id"]),
+            movie=str(data["movie"]),
             voxel_x_um=float(data["voxel_x_um"]),
             voxel_y_um=float(data["voxel_y_um"]),
             start_frame=int(data["start_frame"]),
@@ -253,13 +308,13 @@ class TrackedRoi:
             keyframes=keyframes,
             frames=frames,
             costs=costs,
-            silhouette_sigma=float(data.get("silhouette_sigma", 0.0)),
+            blur_sigma=float(data.get("blur_sigma", 0.0)),
             maximum_angle=float(data.get("maximum_angle", 0.0)),
         )
 
 
-class TrackBoxRoiTracker:
-    """Track a `TrackedRoi` from its keyframes with the `track-box` command of DriftCorrect.
+class RegionTracker:
+    """Track a `Region` from its keyframes with the `track-box` command of DriftCorrect.
 
     It tracks backward from the first keyframe, forward between neighbouring keyframes, and forward after the last
     keyframe. Between two keyframes, the box that tracking reaches at the later keyframe is compared with the box
@@ -270,7 +325,7 @@ class TrackBoxRoiTracker:
     `movie_path` is the movie or projection file that the boxes are drawn on.
     `command` is the program and the arguments that start `track-box`, such as `[dc, "track-box"]` or
     `[python, track_box.py]`, and the movie and the settings are added after them.
-    `silhouette_sigma` sets the Gaussian blur width in pixels before matching. A larger value averages out
+    `blur_sigma` sets the Gaussian blur width in pixels before matching. A larger value averages out
     individual nuclei to track the outer tissue outline, and `0.0` tracks raw nuclear texture.
     `maximum_angle` sets the largest turn in degrees tested between adjacent frames. A larger value tracks
     steeper rotations at higher compute cost, and `0.0` restricts matching to pure translation.
@@ -281,53 +336,63 @@ class TrackBoxRoiTracker:
         self,
         movie_path: Path,
         command: list[str],
-        silhouette_sigma: float = 12.0,
+        blur_sigma: float = 12.0,
         maximum_angle: float = 10.0,
         channel: int = 0,
     ) -> None:
         # Reject negative matching settings before any run starts.
-        if silhouette_sigma < 0:
-            raise ValueError(f"silhouette_sigma cannot be negative, got {silhouette_sigma}")
+        if blur_sigma < 0:
+            raise ValueError(f"blur_sigma cannot be negative, got {blur_sigma}")
         if maximum_angle < 0:
             raise ValueError(f"maximum_angle cannot be negative, got {maximum_angle}")
         self.movie_path = movie_path
         self.command = command
-        self.silhouette_sigma = float(silhouette_sigma)
+        self.blur_sigma = float(blur_sigma)
         self.maximum_angle = float(maximum_angle)
         self.channel = channel
 
-    def _propagate_segment(
+    def _track_run(
         self,
-        frames_seq: list[int],
-        start_pose: BoxPose,
+        frame_order: list[int],
+        start_shape: RegionShape,
         tick: Callable[[], None],
-        poses: dict[int, BoxPose],
+        shapes: dict[int, RegionShape],
         costs: dict[int, float],
     ) -> None:
-        """Run `track-box` along `frames_seq` from `start_pose` and write each box into `poses` and `costs`.
+        """Run `track-box` along `frame_order` from `start_shape` and write each box into `shapes` and `costs`.
 
         `track-box` prints one JSON line per frame as soon as the box there is found, so the boxes before a frame that
         fails to match remain in both dictionaries when the error is raised. `tick` is called once for every frame
         after the first.
         """
-        # Pass the frames and the starting box in the units track-box expects, which are the same pixels BoxPose uses.
-        box = (start_pose.cx, start_pose.cy, start_pose.width, start_pose.height, start_pose.angle_deg)
+        # Pass the frames and the starting box in the units track-box expects, which are the same pixels RegionShape uses.
+        box = (start_shape.cx, start_shape.cy, start_shape.width, start_shape.height, start_shape.angle_deg)
         command = [
             *self.command, str(self.movie_path),
-            "--frames", ",".join(str(f) for f in frames_seq),
-            "--box", ",".join(f"{v:.6f}" for v in box),
+            "--frames", ",".join(str(f) for f in frame_order),
+            # The values are joined to their option with "=", so a list that starts with a minus sign is not read
+            # as another option.
+            "--box=" + ",".join(f"{v:.6f}" for v in box),
             "--max-angle", str(self.maximum_angle),
-            "--sigma", str(self.silhouette_sigma),
+            "--sigma", str(self.blur_sigma),
             "--channel", str(self.channel),
         ]
+        # A band makes track-box match the band instead of the whole box.
+        if start_shape.band:
+            command += [
+                "--band=" + ",".join(f"{v:.6f}" for point in start_shape.band for v in point),
+                "--band-width", str(start_shape.band_width),
+            ]
 
-        # Read each box as its line arrives, and count every frame after the first as one finished step.
+        # Read each box as its line arrives, and count every frame after the first as one finished step. The band
+        # keeps its points in the box axes, so it rides along with the box unchanged.
         with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
             assert process.stdout is not None and process.stderr is not None
             for line in process.stdout:
                 item = json.loads(line)
                 frame = int(item["frame"])
-                poses[frame] = BoxPose(
+                shapes[frame] = replace(
+                    start_shape,
                     cx=float(item["cx"]),
                     cy=float(item["cy"]),
                     width=float(item["width"]),
@@ -335,7 +400,7 @@ class TrackBoxRoiTracker:
                     angle_deg=float(item["angle_deg"]),
                 )
                 costs[frame] = float(item["cost"])
-                if frame != frames_seq[0]:
+                if frame != frame_order[0]:
                     tick()
             message = process.stderr.read().strip()
 
@@ -345,23 +410,23 @@ class TrackBoxRoiTracker:
 
     def track(
         self,
-        roi: TrackedRoi,
+        region: Region,
         on_progress: Callable[[int, int], None] | None = None,
-    ) -> TrackedRoi:
-        """Track `roi` across `[roi.start_frame, roi.end_frame]` and update `roi.frames` and `roi.costs`.
+    ) -> Region:
+        """Track `region` across `[region.start_frame, region.end_frame]` and update `region.frames` and `region.costs`.
 
         `on_progress` receives `(completed_steps, total_steps)` after each frame comparison when given, and
         `None` disables progress callbacks.
 
-        Each pose is written to `roi.frames` as soon as it is found. When a frame fails to match, the poses found
-        before it stay in `roi` and the `ValueError` names the failing frame.
+        Each shape is written to `region.frames` as soon as it is found. When a frame fails to match, the shapes found
+        before it stay in `region` and the `ValueError` names the failing frame.
         """
         # Collect pinned keyframes falling inside the active frame span.
-        active_kfs = sorted(f for f in roi.keyframes if roi.start_frame <= f <= roi.end_frame)
-        if not active_kfs:
-            raise ValueError("TrackedRoi needs at least one keyframe inside [start_frame, end_frame] to track")
+        pinned_frames = sorted(f for f in region.keyframes if region.start_frame <= f <= region.end_frame)
+        if not pinned_frames:
+            raise ValueError("Region needs at least one keyframe inside [start_frame, end_frame] to track")
 
-        total_steps = max(1, roi.end_frame - roi.start_frame)
+        total_steps = max(1, region.end_frame - region.start_frame)
         done_steps = [0]
 
         def tick() -> None:
@@ -371,56 +436,60 @@ class TrackBoxRoiTracker:
 
         # Clear earlier results and record the matching settings so a partial run is saved with the settings
         # that produced it.
-        roi.frames = {}
-        roi.costs = {}
-        roi.silhouette_sigma = self.silhouette_sigma
-        roi.maximum_angle = self.maximum_angle
+        region.frames = {}
+        region.costs = {}
+        region.blur_sigma = self.blur_sigma
+        region.maximum_angle = self.maximum_angle
 
         # Propagate backward from the earliest keyframe when start_frame precedes it.
-        first_kf = active_kfs[0]
-        if roi.start_frame < first_kf:
-            backward_seq = list(range(first_kf, roi.start_frame - 1, -1))
-            self._propagate_segment(
-                backward_seq, roi.keyframes[first_kf], tick, roi.frames, roi.costs
+        first_keyframe = pinned_frames[0]
+        if region.start_frame < first_keyframe:
+            backward_order = list(range(first_keyframe, region.start_frame - 1, -1))
+            self._track_run(
+                backward_order, region.keyframes[first_keyframe], tick, region.frames, region.costs
             )
 
         # Propagate across each bracketed keyframe pair and distribute any endpoint drift linearly.
-        # The raw matched poses are written first and then replaced by the corrected poses once the
+        # The raw matched shapes are written first and then replaced by the corrected shapes once the
         # segment reaches the next keyframe.
-        for kf_a, kf_b in zip(active_kfs[:-1], active_kfs[1:]):
-            forward_seq = list(range(kf_a, kf_b + 1))
-            self._propagate_segment(
-                forward_seq, roi.keyframes[kf_a], tick, roi.frames, roi.costs
+        for keyframe_a, keyframe_b in zip(pinned_frames[:-1], pinned_frames[1:]):
+            forward_order = list(range(keyframe_a, keyframe_b + 1))
+            self._track_run(
+                forward_order, region.keyframes[keyframe_a], tick, region.frames, region.costs
             )
-            end_raw = roi.frames[kf_b]
-            target = roi.keyframes[kf_b]
+            end_raw = region.frames[keyframe_b]
+            target = region.keyframes[keyframe_b]
             err_cx = target.cx - end_raw.cx
             err_cy = target.cy - end_raw.cy
             err_w = target.width - end_raw.width
             err_h = target.height - end_raw.height
             err_ang = _wrap_angle_deg(target.angle_deg - end_raw.angle_deg)
-            span = float(kf_b - kf_a)
+            span = float(keyframe_b - keyframe_a)
 
-            for f in forward_seq:
-                frac = (f - kf_a) / span
-                raw_p = roi.frames[f]
-                roi.frames[f] = BoxPose(
-                    cx=raw_p.cx + frac * err_cx,
-                    cy=raw_p.cy + frac * err_cy,
-                    width=raw_p.width + frac * err_w,
-                    height=raw_p.height + frac * err_h,
-                    angle_deg=_wrap_angle_deg(raw_p.angle_deg + frac * err_ang),
+            for f in forward_order:
+                fraction = (f - keyframe_a) / span
+                raw_shape = region.frames[f]
+                region.frames[f] = RegionShape(
+                    cx=raw_shape.cx + fraction * err_cx,
+                    cy=raw_shape.cy + fraction * err_cy,
+                    width=raw_shape.width + fraction * err_w,
+                    height=raw_shape.height + fraction * err_h,
+                    angle_deg=_wrap_angle_deg(raw_shape.angle_deg + fraction * err_ang),
+                    # The band moves from the opening keyframe's band toward the closing keyframe's band in the
+                    # box axes, as the box size does.
+                    band=blend_band(raw_shape.band, target.band, fraction),
+                    band_width=raw_shape.band_width + fraction * (target.band_width - raw_shape.band_width),
                 )
             # The closing keyframe is pinned by hand, so its mismatch cost is 0 like the opening keyframe.
-            roi.costs[kf_b] = 0.0
+            region.costs[keyframe_b] = 0.0
 
         # Propagate freely forward from the last keyframe to end_frame.
-        last_kf = active_kfs[-1]
-        if last_kf <= roi.end_frame:
-            tail_seq = list(range(last_kf, roi.end_frame + 1))
-            self._propagate_segment(
-                tail_seq, roi.keyframes[last_kf], tick, roi.frames, roi.costs
+        last_keyframe = pinned_frames[-1]
+        if last_keyframe <= region.end_frame:
+            tail_order = list(range(last_keyframe, region.end_frame + 1))
+            self._track_run(
+                tail_order, region.keyframes[last_keyframe], tick, region.frames, region.costs
             )
 
-        return roi
+        return region
 

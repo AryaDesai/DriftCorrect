@@ -478,12 +478,12 @@ struct TrackBox: ParsableCommand {
     @Option(help: "The width in pixels of the Gaussian blur applied to each projection before matching (default: 12). A larger value hides single nuclei so the box follows the outline of the tissue. With 0 the box follows the nuclei.")
     var sigma = 12.0
 
-    @Option(help: "A line that the matching follows instead of the whole box, as x, y pairs separated by commas, such as -50,0,0,20,50,0. Each point is in pixels from the box centre along the box's width and along its height, so the line moves and turns with the box. Needs --band-width.")
+    @Option(help: "A line that the matching follows instead of the whole box, as x, y pairs separated by commas, such as -50,0,0,20,50,0. Each point is in pixels from the box centre along the box's width and along its height, so the line moves and turns with the box.")
     var band: String?
 
     @Option(name: [.customLong("band-width"), .customLong("band_width")],
-            help: "The width in pixels of the band around the --band line that the matching uses. A larger value covers more tissue on both sides of the line.")
-    var bandWidth: Double?
+            help: "The width in pixels of the band around the --band line that the matching uses (default: 150). A larger value covers more tissue on both sides of the line.")
+    var bandWidth = 150.0
 
     @OptionGroup var backend: BackendOption
 
@@ -506,9 +506,7 @@ struct TrackBox: ParsableCommand {
                 throw ValidationError("--band must be at least two x, y pairs separated by commas")
             }
             line = stride(from: 0, to: v.count, by: 2).map { (x: v[$0], y: v[$0 + 1]) }
-            guard let bandWidth, bandWidth > 0 else { throw ValidationError("--band needs a positive --band-width") }
-        } else if bandWidth != nil {
-            throw ValidationError("--band-width needs --band")
+            guard bandWidth > 0 else { throw ValidationError("--band-width must be positive") }
         }
         let url = URL(fileURLWithPath: movie)
         let source: FrameSource = url.pathExtension.lowercased() == "nd2" ? try ND2Source(url: url) : try TIFFSource(url: url)
@@ -547,7 +545,7 @@ struct TrackBox: ParsableCommand {
             let next = try prepared(t)
             let region = line.isEmpty
                 ? current.mask(width: previous.width, height: previous.height)
-                : current.bandMask(points: line, bandWidth: bandWidth!, width: previous.width, height: previous.height)
+                : current.bandMask(points: line, bandWidth: bandWidth, width: previous.width, height: previous.height)
             let m = XYMatch.match(previous, next, region: region, maximumAngle: maxAngle)
             guard m.cost.isFinite else {
                 throw TrackBoxError(description: "No valid match at timepoint \(t). Pin a keyframe at this timepoint.")

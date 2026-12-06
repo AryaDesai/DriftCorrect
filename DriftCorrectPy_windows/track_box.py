@@ -65,21 +65,15 @@ class RotatedBox:
         placed = [(self.cx + x * co - y * si, self.cy + x * si + y * co) for x, y in points]
         reach = band_width / 2
         inside = np.zeros((height, width), dtype=bool)
-        # Mark each pixel whose distance to the nearest point of a segment is at most half the band width. The
-        # nearest point is the pixel projected onto the segment, held at the segment's two ends.
+        # Mark each pixel within half the band width of a segment, as image_match.within_band measures it.
         for (ax, ay), (bx, by) in zip(placed, placed[1:]):
-            ex, ey = bx - ax, by - ay
-            length2 = ex * ex + ey * ey
             # Only the pixels around the segment can be inside its part of the band.
             x0, x1 = max(0, math.floor(min(ax, bx) - reach)), min(width - 1, math.ceil(max(ax, bx) + reach))
             y0, y1 = max(0, math.floor(min(ay, by) - reach)), min(height - 1, math.ceil(max(ay, by) + reach))
             if x0 > x1 or y0 > y1:
                 continue
             y, x = np.mgrid[y0:y1 + 1, x0:x1 + 1]
-            px, py = x - ax, y - ay
-            t = np.clip((px * ex + py * ey) / length2, 0, 1) if length2 > 0 else np.zeros_like(px, dtype=float)
-            dx, dy = px - t * ex, py - t * ey
-            inside[y0:y1 + 1, x0:x1 + 1] |= dx * dx + dy * dy <= reach * reach
+            inside[y0:y1 + 1, x0:x1 + 1] |= image_match.within_band([(ax, ay), (bx, by)], band_width, x, y)
         return inside
 
     def moved(self, step: np.ndarray) -> "RotatedBox":
@@ -161,11 +155,10 @@ def main() -> int:
     parser.add_argument("--band",
                         help="A line that the matching follows instead of the whole box, as x, y pairs separated by "
                              "commas, such as -50,0,0,20,50,0. Each point is in pixels from the box centre along the "
-                             "box's width and along its height, so the line moves and turns with the box. Needs "
-                             "--band-width.")
-    parser.add_argument("--band-width", "--band_width", dest="band_width", type=float,
-                        help="The width in pixels of the band around the --band line that the matching uses. A larger "
-                             "value covers more tissue on both sides of the line.")
+                             "box's width and along its height, so the line moves and turns with the box.")
+    parser.add_argument("--band-width", "--band_width", dest="band_width", type=float, default=150.0,
+                        help="The width in pixels of the band around the --band line that the matching uses "
+                             "(default: 150). A larger value covers more tissue on both sides of the line.")
     parser.add_argument("--cpu", action="store_true", help="Use NumPy/SciPy even when CUDA is available.")
     args = parser.parse_args()
 
@@ -192,10 +185,8 @@ def main() -> int:
         if len(v) < 4 or len(v) % 2:
             parser.error("--band must be at least two x, y pairs separated by commas")
         line = list(zip(v[0::2], v[1::2]))
-        if args.band_width is None or args.band_width <= 0:
-            parser.error("--band needs a positive --band-width")
-    elif args.band_width is not None:
-        parser.error("--band-width needs --band")
+        if args.band_width <= 0:
+            parser.error("--band-width must be positive")
     source = FrameSource(args.movie)
     try:
         if not all(1 <= t <= source.T for t in order):
@@ -210,7 +201,7 @@ def main() -> int:
             print(json.dumps({"frame": t, **{k: float(f"{v:.6f}") for k, v in values.items()}}), flush=True)
 
         track_box(source, order, RotatedBox(*b), args.channel, args.max_angle, args.sigma,
-                  get_backend(prefer_gpu=not args.cpu), emit, line, args.band_width or 0.0)
+                  get_backend(prefer_gpu=not args.cpu), emit, line, args.band_width)
     except TrackBoxError as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1

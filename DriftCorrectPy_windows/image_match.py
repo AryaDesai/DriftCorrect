@@ -283,6 +283,24 @@ def match(a, b, region=None, maximum_angle=0.0, xp=np, nd=ndimage):
     return shift(best[1] + fraction_x, best[0] + fraction_y) @ turn, best[2]
 
 
+def within_band(line, band_width, x, y):
+    """Return a boolean array that is true where the points (x, y) lie within half of `band_width` of the line
+    through the (x, y) points of `line`. `x` and `y` are arrays of the same shape, in the same pixels as `line`. A
+    larger `band_width` takes in more points on both sides of the line."""
+    reach = band_width / 2
+    inside = np.zeros(np.shape(x), dtype=bool)
+    # The distance to a segment is measured to the nearest point of the segment, which is the point projected onto
+    # the segment and held at its two ends. A point is inside when that distance to any segment is at most `reach`.
+    for (ax, ay), (bx, by) in zip(line, line[1:]):
+        ex, ey = bx - ax, by - ay
+        length2 = ex * ex + ey * ey
+        px, py = x - ax, y - ay
+        t = np.clip((px * ex + py * ey) / length2, 0, 1) if length2 > 0 else np.zeros(np.shape(x))
+        dx, dy = px - t * ex, py - t * ey
+        inside |= dx * dx + dy * dy <= reach * reach
+    return inside
+
+
 def region(follow, mask, to_first, width, height):
     """Return the pixels of one timepoint that the matching compares, or None for the whole frame. `follow` is
     "whole", "mask", or a box (x, y, width, height) in pixels of the first timepoint. `mask` is the embryo mask of
