@@ -258,6 +258,9 @@ public enum ZCorrectPipeline {
         let dir = options.input.deletingLastPathComponent()
         let out = dir.appendingPathComponent("\(stem)_z.ome.tif")
         let csv = dir.appendingPathComponent("\(stem)_z_shifts.csv")
+        // Write the table of z shifts and scores before the stack, so that it exists even if writing fails.
+        try ZReport.csv(steps: tracker.steps, plan: plan, stageZ: meta.stageZ).write(to: csv, atomically: true, encoding: .utf8)
+        ctx.log("  Saved \(csv.lastPathComponent)")
         ctx.log("\n--- Pass 2: moving slices ---")
         ctx.log("  Saving \(out.lastPathComponent) ...")
         let writer = try OMETIFFWriter(url: out, t: plan.kept.count, c: src.c, z: src.z + plan.padLow + plan.padHigh, y: src.y, x: src.x,
@@ -272,9 +275,7 @@ public enum ZCorrectPipeline {
             ctx.progress("Pass 2: moving slices", t + 1, plan.kept.count)
         })
         try writer.finish()
-        try ZReport.csv(steps: tracker.steps, plan: plan, stageZ: meta.stageZ).write(to: csv, atomically: true, encoding: .utf8)
         ctx.log("  Saved \(out.lastPathComponent)")
-        ctx.log("  Saved \(csv.lastPathComponent)")
         return Result(tiff: out, csv: csv, steps: tracker.steps, plan: plan)
     }
 }

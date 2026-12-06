@@ -237,6 +237,8 @@ def align(args):
     # body.
     steps = [[] for _ in range(P)]
     poses = [[] for _ in range(P)]
+    # With image matching, the mismatch of the xy match of each kept timepoint, for the table of shifts.
+    costs = [[] for _ in range(P)]
     # The pixels above 0 of each kept timepoint, as the box that holds them. The output keeps only the part of the
     # canvas that they reach.
     boxes = [[] for _ in range(P)]
@@ -302,6 +304,7 @@ def align(args):
                         if image:
                             previous = (current, mask, t)
                             steps[p].append(step)
+                            costs[p].append(cost)
                             # The pose is the centre of the mask as (x, y). An empty mask has no centre.
                             poses[p].append((centre[1], centre[0]) if hold and mask is not None and mask.any() else None)
                         elif centroid_method:
@@ -372,10 +375,26 @@ def align(args):
         for p in range(P):
             log(f"\n  Embryo {p}/{P - 1}")
             path = tiff_path(p)
-            log(f"    Saving {path.name}{' (streaming)' if args.low_memory else ''} ...")
-            aligned = movies(p, True, H, W)
             correction = plans[p]
             kept = correction.kept if correction is not None else np.arange(T)
+            # Write the table of z shifts and scores before the stack, so that it exists even if writing fails.
+            if correction is not None:
+                table = path.with_name(f"{stem_without_ome(path)}_shifts.csv")
+                trackers[p].save_csv(table, correction)
+                log(f"    Saved {table.name}")
+            # Write the applied xy shift and angle of every kept timepoint, with the mismatch of its xy match. The
+            # centroid method does not rotate and has no mismatch, so its angle is 0 and its mismatch is empty.
+            if image or centroid_method:
+                table = path.with_name(f"{stem_without_ome(path)}_xy_shifts.csv")
+                with open(table, "w", encoding="utf-8") as f:
+                    f.write("t,dy,dx,angle,mismatch\n")
+                    for index, t in enumerate(kept):
+                        angle = image_match.angle_of(transforms[p][index]) if image else 0.0
+                        cost = f"{costs[p][index]:.3f}" if image else ""
+                        f.write(f"{t},{shifts[p][index][0]:.3f},{shifts[p][index][1]:.3f},{angle:.3f},{cost}\n")
+                log(f"    Saved {table.name}")
+            log(f"    Saving {path.name}{' (streaming)' if args.low_memory else ''} ...")
+            aligned = movies(p, True, H, W)
             depth = Z + correction.pad_low + correction.pad_high if correction is not None else Z
 
             def pass2(index, p=p, aligned=aligned, correction=correction, kept=kept):
@@ -430,10 +449,6 @@ def align(args):
                     aligned.cancel()
                 raise
             log(f"    Saved {path.name}")
-            if correction is not None:
-                table = path.with_name(f"{stem_without_ome(path)}_shifts.csv")
-                trackers[p].save_csv(table, correction)
-                log(f"    Saved {table.name}")
             written.append(path)
             for m in (movie_paths(p, True) + movie_paths(p, False)) if not args.no_movies else []:
                 log(f"    Saved {m.name}")

@@ -173,6 +173,8 @@ public final class AlignPipeline {
         // With image matching, the step that moves each kept timepoint onto the kept one before it, and the pose of
         // the body.
         var steps = [[Rigid]](repeating: [], count: P), poses = [[BodyPose?]](repeating: [], count: P)
+        // With image matching, the mismatch of the xy match of each kept timepoint, for the table of shifts.
+        var costs = [[Double]](repeating: [], count: P)
         // The shift of each kept timepoint. The mask centre method measures it in pass 1, and image matching fills
         // it in from the transforms after pass 1.
         var shifts = [[(dy: Double, dx: Double)]](repeating: [], count: P)
@@ -218,8 +220,9 @@ public final class AlignPipeline {
                     var line: String
                     // The shift that moves the centre of the mask to the centre of the frame, for the mask centre method.
                     var shift = (dy: 0.0, dx: 0.0)
+                    var cost = 0.0
                     if let current = item.xy {
-                        var cost = 0.0, weak = false
+                        var weak = false
                         if let prev = previous {
                             let region = XYMatch.region(xy.region, mask: prev.mask, shape: xyShapes?[p][prev.t],
                                                         width: current.width, height: current.height)
@@ -257,6 +260,7 @@ public final class AlignPipeline {
                         if let current = item.xy {
                             previous = (current, item.detection?.mask, t)
                             steps[p].append(step)
+                            costs[p].append(cost)
                             // The pose is the centre of the mask. An empty mask has no centre.
                             let found = xy.holdInPlace ? item.detection.flatMap { $0.mask?.bits.contains(true) == true ? $0 : nil } : nil
                             poses[p].append(found.map { BodyPose(x: $0.centre.x, y: $0.centre.y) })
@@ -334,11 +338,31 @@ public final class AlignPipeline {
         for p in 0..<P {
             ctx.log("\n  Embryo \(p)/\(P - 1)")
             let url = tiffURL(input, p: p)
-            ctx.log("    Saving \(url.lastPathComponent)\(options.lowMemory ? " (streaming)" : "") ...")
             let plan = plans.isEmpty ? nil : plans[p]
+            // Write the table of z shifts and scores before the stack, so that it exists even if writing fails.
+            if let pl = plan {
+                let csv = url.deletingLastPathComponent()
+                    .appendingPathComponent(url.lastPathComponent.replacingOccurrences(of: ".ome.tif", with: "_shifts.csv"))
+                try ZReport.csv(steps: trackers[p].steps, plan: pl, stageZ: src.metadata(position: p).stageZ)
+                    .write(to: csv, atomically: true, encoding: .utf8)
+                ctx.log("    Saved \(csv.lastPathComponent)")
+            }
+            let kept = plan?.kept ?? Array(0..<T)
+            // Write the applied xy shift and angle of every kept timepoint, with the mismatch of its xy match. The
+            // mask centre method does not rotate and has no mismatch, so its angle is 0 and its mismatch is empty.
+            let xyCSV = url.deletingLastPathComponent()
+                .appendingPathComponent(url.lastPathComponent.replacingOccurrences(of: ".ome.tif", with: "_xy_shifts.csv"))
+            var rows = ["t,dy,dx,angle,mismatch"]
+            for (index, t) in kept.enumerated() {
+                let cost = centred ? "" : PyFormat.fmt("%.3f", costs[p][index])
+                rows.append("\(t)," + PyFormat.fmt("%.3f,%.3f,%.3f,", shifts[p][index].dy, shifts[p][index].dx,
+                                                   transforms[p][index].degrees) + cost)
+            }
+            try (rows.joined(separator: "\n") + "\n").write(to: xyCSV, atomically: true, encoding: .utf8)
+            ctx.log("    Saved \(xyCSV.lastPathComponent)")
+            ctx.log("    Saving \(url.lastPathComponent)\(options.lowMemory ? " (streaming)" : "") ...")
             var meta = src.metadata(position: p)
             if let pl = plan { meta = ZReport.correctedStage(meta, plan: pl) }
-            let kept = plan?.kept ?? Array(0..<T)
             let writer = try OMETIFFWriter(url: url, t: kept.count, c: src.c, z: src.z + (plan?.padLow ?? 0) + (plan?.padHigh ?? 0),
                                            y: Y, x: X, type: .uint16, metadata: meta, bigTIFF: options.lowMemory ? true : nil)
             let aligned = try movies.map {
@@ -373,13 +397,6 @@ public final class AlignPipeline {
             }
             ctx.log("    Saved \(url.lastPathComponent)")
             result.tiffs.append(url)
-            if let pl = plan {
-                let csv = url.deletingLastPathComponent()
-                    .appendingPathComponent(url.lastPathComponent.replacingOccurrences(of: ".ome.tif", with: "_shifts.csv"))
-                try ZReport.csv(steps: trackers[p].steps, plan: pl, stageZ: src.metadata(position: p).stageZ)
-                    .write(to: csv, atomically: true, encoding: .utf8)
-                ctx.log("    Saved \(csv.lastPathComponent)")
-            }
             if let a = aligned {
                 result.movies += a.urls
                 for u in a.urls { ctx.log("    Saved \(u.lastPathComponent)") }
