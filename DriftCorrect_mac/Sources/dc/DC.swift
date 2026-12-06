@@ -408,6 +408,35 @@ struct RotatedBox {
         return inside
     }
 
+    /// Return the pixels of a `width` by `height` image that lie within half of `bandWidth` of a line through
+    /// `points`, row by row. Each point is given in the box's own axes, in pixels from the centre along the box's width
+    /// and along its height, so the line moves and turns with the box.
+    func bandMask(points: [(x: Double, y: Double)], bandWidth: Double, width w: Int, height h: Int) -> [Bool] {
+        // Place the points in the image by turning them with the box and adding the centre.
+        let r = angle * .pi / 180, co = cos(r), si = sin(r)
+        let placed = points.map { (x: cx + $0.x * co - $0.y * si, y: cy + $0.x * si + $0.y * co) }
+        let reach = bandWidth / 2
+        var inside = [Bool](repeating: false, count: w * h)
+        // Mark each pixel whose distance to the nearest point of a segment is at most half the band width. The nearest
+        // point is the pixel projected onto the segment, held at the segment's two ends.
+        for (a, b) in zip(placed, placed.dropFirst()) {
+            let ex = b.x - a.x, ey = b.y - a.y, length2 = ex * ex + ey * ey
+            // Only the pixels around the segment can be inside its part of the band.
+            let x0 = max(0, Int(floor(min(a.x, b.x) - reach))), x1 = min(w - 1, Int(ceil(max(a.x, b.x) + reach)))
+            let y0 = max(0, Int(floor(min(a.y, b.y) - reach))), y1 = min(h - 1, Int(ceil(max(a.y, b.y) + reach)))
+            guard x0 <= x1, y0 <= y1 else { continue }
+            for y in y0...y1 {
+                for x in x0...x1 {
+                    let px = Double(x) - a.x, py = Double(y) - a.y
+                    let t = length2 > 0 ? min(max((px * ex + py * ey) / length2, 0), 1) : 0
+                    let dx = px - t * ex, dy = py - t * ey
+                    if dx * dx + dy * dy <= reach * reach { inside[y * w + x] = true }
+                }
+            }
+        }
+        return inside
+    }
+
     /// Return the box carried to the later timepoint by `step`, the transform that `XYMatch.match` returns, which
     /// moves the later timepoint onto the earlier one. The box keeps its size.
     func moved(by step: Rigid) -> RotatedBox {
@@ -449,6 +478,13 @@ struct TrackBox: ParsableCommand {
     @Option(help: "The width in pixels of the Gaussian blur applied to each projection before matching (default: 12). A larger value hides single nuclei so the box follows the outline of the tissue. With 0 the box follows the nuclei.")
     var sigma = 12.0
 
+    @Option(help: "A line that the matching follows instead of the whole box, as x, y pairs separated by commas, such as -50,0,0,20,50,0. Each point is in pixels from the box centre along the box's width and along its height, so the line moves and turns with the box. Needs --band-width.")
+    var band: String?
+
+    @Option(name: [.customLong("band-width"), .customLong("band_width")],
+            help: "The width in pixels of the band around the --band line that the matching uses. A larger value covers more tissue on both sides of the line.")
+    var bandWidth: Double?
+
     @OptionGroup var backend: BackendOption
 
     func run() throws {
@@ -462,6 +498,18 @@ struct TrackBox: ParsableCommand {
             throw ValidationError("--box must be cx,cy,width,height,angle with a positive width and height")
         }
         guard maxAngle >= 0, sigma >= 0 else { throw ValidationError("--max-angle and --sigma must be 0 or more") }
+        // Read the band line as x, y pairs. Without --band the whole box is matched.
+        var line: [(x: Double, y: Double)] = []
+        if let band {
+            let v = band.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+            guard v.count == band.split(separator: ",").count, v.count >= 4, v.count % 2 == 0 else {
+                throw ValidationError("--band must be at least two x, y pairs separated by commas")
+            }
+            line = stride(from: 0, to: v.count, by: 2).map { (x: v[$0], y: v[$0 + 1]) }
+            guard let bandWidth, bandWidth > 0 else { throw ValidationError("--band needs a positive --band-width") }
+        } else if bandWidth != nil {
+            throw ValidationError("--band-width needs --band")
+        }
         let url = URL(fileURLWithPath: movie)
         let source: FrameSource = url.pathExtension.lowercased() == "nd2" ? try ND2Source(url: url) : try TIFFSource(url: url)
         guard order.allSatisfy({ (1...source.t).contains($0) }) else {
@@ -490,14 +538,17 @@ struct TrackBox: ParsableCommand {
             FileHandle.standardOutput.write(line.data(using: .utf8)!)
         }
 
-        // Match each timepoint with the one before it inside the current box, then carry the box along.
+        // Match each timepoint with the one before it inside the current box, or inside the band when one is given,
+        // then carry the box along.
         var current = RotatedBox(cx: b[0], cy: b[1], width: b[2], height: b[3], angle: b[4])
         emit(order[0], current, cost: 0)
         var previous = try prepared(order[0])
         for t in order.dropFirst() {
             let next = try prepared(t)
-            let m = XYMatch.match(previous, next, region: current.mask(width: previous.width, height: previous.height),
-                                  maximumAngle: maxAngle)
+            let region = line.isEmpty
+                ? current.mask(width: previous.width, height: previous.height)
+                : current.bandMask(points: line, bandWidth: bandWidth!, width: previous.width, height: previous.height)
+            let m = XYMatch.match(previous, next, region: region, maximumAngle: maxAngle)
             guard m.cost.isFinite else {
                 throw TrackBoxError(description: "No valid match at timepoint \(t). Pin a keyframe at this timepoint.")
             }
