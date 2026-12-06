@@ -2,7 +2,7 @@
 name = "driftcorrect"
 version = "0.1.0"
 description = "Microscopy movie alignment and drift correction"
-requires-python = ">=3.12,<3.13"
+requires-python = ">=3.14,<3.15"
 dependencies = [
     "numpy>=1.26",
     "scipy>=1.11",

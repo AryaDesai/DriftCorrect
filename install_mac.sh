@@ -38,7 +38,7 @@ FFMPEG_DIR="$HOME/Library/Application Support/DriftCorrect"
 mkdir -p "$FFMPEG_DIR"
 install -m 755 "$INSTALL_TMP"/wheel/imageio_ffmpeg/binaries/ffmpeg-* "$FFMPEG_DIR/ffmpeg"
 
-# Install the Python version of DriftCorrect, which the app runs for the Region window. uv installs Python 3.12 and the
+# Install the Python version of DriftCorrect, which the app runs for the Region window. uv installs Python 3.14 and the
 # packages that uv.lock pins into the support folder, so nothing outside it changes and no administrator access is
 # needed. The installer of uv is told not to change the shell profile.
 SUPPORT_DIR="$HOME/Library/Application Support/DriftCorrect"

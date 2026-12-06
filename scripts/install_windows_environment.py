@@ -48,7 +48,7 @@ def main():
     root = Path(__file__).resolve().parent.parent
     python = root / ".venv/Scripts/python.exe"
     sync = [sys.executable, "-m", "uv", "sync", "--project", str(root),
-            "--python", "3.12", "--locked"]
+            "--python", "3.14", "--locked"]
     for extra in detect_cuda():
         print(f"Installing NVIDIA acceleration ({extra})...", flush=True)
         if subprocess.run(sync + ["--extra", extra]).returncode:
