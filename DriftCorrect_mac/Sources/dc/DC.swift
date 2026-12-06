@@ -471,6 +471,9 @@ struct TrackBox: ParsableCommand {
     @Option(help: "The channel to match, as an index that starts at 0 (default: 0).")
     var channel = 0
 
+    @Option(help: "The position to match in a file that holds several, as an index that starts at 0 (default: 0).")
+    var position = 0
+
     @Option(name: [.customLong("max-angle"), .customLong("max_angle")],
             help: "The largest turn between two neighbouring timepoints that the matching looks for, in degrees (default: 10). A larger value follows steeper turns and takes longer. With 0 the matching only shifts.")
     var maxAngle = 10.0
@@ -513,6 +516,9 @@ struct TrackBox: ParsableCommand {
         guard order.allSatisfy({ (1...source.t).contains($0) }) else {
             throw ValidationError("Every timepoint in --frames must be between 1 and \(source.t)")
         }
+        guard (0..<source.positions).contains(position) else {
+            throw ValidationError("--position must be between 0 and \(source.positions - 1)")
+        }
         guard (0..<source.c).contains(channel) else {
             throw ValidationError("--channel must be between 0 and \(source.c - 1)")
         }
@@ -521,7 +527,7 @@ struct TrackBox: ParsableCommand {
         // Project one timepoint over z, blur it into an outline when asked, and prepare it for matching. The blur adds
         // a small floor so that dark pixels outside the tissue still count as data.
         func prepared(_ t: Int) throws -> XYFrame {
-            var image = try compute.maxProjectZ(try source.readFrame(t: t - 1, p: 0), channel: channel)
+            var image = try compute.maxProjectZ(try source.readFrame(t: t - 1, p: position), channel: channel)
             if sigma > 0 {
                 image = try compute.gaussian(image, sigma: sigma)
                 image.pixels = image.pixels.map { $0 + 1e-3 }

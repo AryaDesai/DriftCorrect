@@ -330,6 +330,7 @@ class RegionTracker:
     `maximum_angle` sets the largest turn in degrees tested between adjacent frames. A larger value tracks
     steeper rotations at higher compute cost, and `0.0` restricts matching to pure translation.
     `channel` is the 0 starting channel of the file that is matched, and a nuclear channel works best.
+    `position` is the 0 starting position of the file that is matched, for files that hold several.
     """
 
     def __init__(
@@ -339,6 +340,7 @@ class RegionTracker:
         blur_sigma: float = 12.0,
         maximum_angle: float = 10.0,
         channel: int = 0,
+        position: int = 0,
     ) -> None:
         # Reject negative matching settings before any run starts.
         if blur_sigma < 0:
@@ -350,6 +352,7 @@ class RegionTracker:
         self.blur_sigma = float(blur_sigma)
         self.maximum_angle = float(maximum_angle)
         self.channel = channel
+        self.position = position
 
     def _track_run(
         self,
@@ -376,6 +379,7 @@ class RegionTracker:
             "--max-angle", str(self.maximum_angle),
             "--sigma", str(self.blur_sigma),
             "--channel", str(self.channel),
+            "--position", str(self.position),
         ]
         # A band makes track-box match the band instead of the whole box.
         if start_shape.band:

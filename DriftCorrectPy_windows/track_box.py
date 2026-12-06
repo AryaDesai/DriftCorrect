@@ -87,13 +87,14 @@ class RotatedBox:
         return RotatedBox(float(cx), float(cy), self.width, self.height, 180.0 if turned == -180 else turned)
 
 
-def track_box(source: FrameSource, order: list[int], box: RotatedBox, channel: int, maximum_angle: float,
-              sigma: float, backend: object, emit: Callable[[int, "RotatedBox", float], None],
+def track_box(source: FrameSource, order: list[int], box: RotatedBox, channel: int, position: int,
+              maximum_angle: float, sigma: float, backend: object, emit: Callable[[int, "RotatedBox", float], None],
               band: list[tuple[float, float]] | None = None, band_width: float = 0.0) -> None:
     """Carry `box` from the first timepoint of `order` along the rest and call `emit(t, box, cost)` for each one.
 
     `order` holds the timepoints to visit, counted from 1, and `box` is the box at the first of them.
     `channel` is the channel that is matched, counted from 0.
+    `position` is the position of the file that is matched, counted from 0, for files that hold several.
     `maximum_angle` is the largest turn between two neighbouring timepoints that the matching looks for, in
     degrees. A larger value follows steeper turns and takes longer, and 0 only shifts.
     `sigma` is the width in pixels of the Gaussian blur applied to each projection before matching. A larger value
@@ -110,7 +111,7 @@ def track_box(source: FrameSource, order: list[int], box: RotatedBox, channel: i
     # Project one timepoint over z, blur it into an outline when asked, and prepare it for matching. The blur adds
     # a small floor so that dark pixels outside the tissue still count as data.
     def prepared(t: int) -> image_match.Frame:
-        image = backend.max_project(source.read_frame(t - 1, 0), channel)
+        image = backend.max_project(source.read_frame(t - 1, position), channel)
         if sigma > 0:
             image = backend.gaussian(image, sigma) + np.float32(1e-3)
         return image_match.prepare(image, xp=xp)
@@ -144,6 +145,9 @@ def main() -> int:
                              "in degrees, in pixels counted from the centre of the top left pixel.")
     parser.add_argument("--channel", type=int, default=0,
                         help="The channel to match, as an index that starts at 0 (default: 0).")
+    parser.add_argument("--position", type=int, default=0,
+                        help="The position to match in a file that holds several, as an index that starts at 0 "
+                             "(default: 0).")
     parser.add_argument("--max-angle", "--max_angle", dest="max_angle", type=float, default=10.0,
                         help="The largest turn between two neighbouring timepoints that the matching looks for, in "
                              "degrees (default: 10). A larger value follows steeper turns and takes longer. With 0 the "
@@ -191,6 +195,8 @@ def main() -> int:
     try:
         if not all(1 <= t <= source.T for t in order):
             parser.error(f"Every timepoint in --frames must be between 1 and {source.T}")
+        if not 0 <= args.position < source.P:
+            parser.error(f"--position must be between 0 and {source.P - 1}")
         if not 0 <= args.channel < source.C:
             parser.error(f"--channel must be between 0 and {source.C - 1}")
 
@@ -200,7 +206,7 @@ def main() -> int:
                       "angle_deg": box.angle, "cost": cost}
             print(json.dumps({"frame": t, **{k: float(f"{v:.6f}") for k, v in values.items()}}), flush=True)
 
-        track_box(source, order, RotatedBox(*b), args.channel, args.max_angle, args.sigma,
+        track_box(source, order, RotatedBox(*b), args.channel, args.position, args.max_angle, args.sigma,
                   get_backend(prefer_gpu=not args.cpu), emit, line, args.band_width)
     except TrackBoxError as error:
         print(f"Error: {error}", file=sys.stderr)
