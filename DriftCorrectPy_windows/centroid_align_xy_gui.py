@@ -11,13 +11,14 @@ from pathlib import Path
 
 from PyQt6.QtCore import QEvent, QProcess
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
+    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel, QMainWindow,
     QMessageBox, QPushButton, QScrollArea, QSpinBox, QTabBar, QToolButton, QVBoxLayout, QWidget,
 )
 
 from backend import get_backend
 from common_gui import WorkerPanel, line_edit, path_row, run_in_background
 from tool_runtime import tool_command
+from tracked_region import region_names
 from useful_functions import FrameSource, stem_without_ome
 
 MODES = ("xyz", "xy", "z")
@@ -29,12 +30,12 @@ HELP = {
     "channel": "The matching follows the pattern of this channel. A nuclear marker works best because its pattern stays the same between timepoints.",
     "mask": "These settings need the embryo mask. Make mask opens the threshold window on this movie and starts from a threshold estimated from the image. Saving there writes a YAML file next to the movie, and this field then points to it. An existing threshold YAML file can also be selected.",
     "method": "Image matching compares each timepoint with the one before it and finds the shift and the turn at which the two images differ least. Mask centre moves the centre of the embryo mask to the centre of the frame, as the original script did, and does not turn the image. The Mask window sets whether that centre is the centroid or the median.",
-    "xy_follow": "The pixels that the matching compares. Whole frame uses every pixel that holds data. Embryo mask uses the pixels inside the mask. A box uses the cells inside the box, which is given as x, y, width, height in pixels of the first timepoint.",
+    "xy_follow": "The pixels that the matching compares. Whole frame uses every pixel that holds data. Embryo mask uses the pixels inside the mask. A region I draw uses the cells inside a region drawn on the movie, which can follow them as they move. Draw region… opens the Region window on this movie with the chosen channel and region, and New region… there makes another.",
     "hold": "Image matching follows the cells. When the cells move through the body, the summed steps slowly carry the frame away and slowly turn it. With this option the centre of the embryo mask sets where the body sits, and the slow turning stays as it was acquired. The matching still removes the jumps and the sudden turns between neighbouring timepoints.",
     "smoothing": "The centre of the mask and the summed turn are averaged over about this many timepoints. A small number follows the mask closely and passes on its wobble. A large number is steadier, and the body can then glide further before the mask pulls it back.",
     "rotation": "Image matching also tries small turns between neighbouring timepoints and removes the sudden ones. With this off the matching only shifts, and the image is never turned.",
     "angle": "The matching tries turns up to this angle between two neighbouring timepoints.",
-    "z_follow": "The pixels whose pattern must stay in the same slice. Whole frame uses every pixel that holds data. Embryo mask uses the pixels inside the mask. A box uses the cells inside the box, which is given as x, y, width, height in pixels of the first timepoint.",
+    "z_follow": "The pixels whose pattern must stay in the same slice. Whole frame uses every pixel that holds data. Embryo mask uses the pixels inside the mask. A region I draw uses the cells inside a region drawn on the movie, which can follow them as they move. Draw region… opens the Region window on this movie with the chosen channel and region, and New region… there makes another.",
     "span": "Each timepoint is compared with the one before it and with the one this many timepoints earlier. A slow movement is too small to measure between neighbours and adds up to a measurable amount over several timepoints. With 1 only neighbours are compared.",
     "drop": "Timepoints whose z movement from the last kept timepoint exceeds this number of slices are left out of the output. The other timepoints are aligned as if the dropped ones were never recorded. When the tissue stays at the new depth, only the first timepoint after the move is dropped.",
     "enlarge": "Adds empty pixels around the frame and empty slices to the stack so that data moved by the correction stays in the file. Without it the file keeps its size and data that moves outside is lost.",
@@ -45,35 +46,55 @@ HELP = {
 
 
 class FollowSettings(QWidget):
-    """The part of the image that image matching or z correction follows."""
+    """The part of the image that image matching or z correction follows. `draw` is called with the chosen region
+    name, or None when there is none yet, to open the Region window."""
 
-    def __init__(self):
+    def __init__(self, draw):
         super().__init__()
         self.region_combo = QComboBox()
         self.region_combo.addItem("Whole frame", "whole")
         self.region_combo.addItem("Embryo mask", "mask")
-        self.region_combo.addItem("Box", "box")
-        self.box_edit = QLineEdit()
-        self.box_edit.setPlaceholderText("x, y, width, height")
-        self.box_edit.setEnabled(False)
-        self.region_combo.currentIndexChanged.connect(lambda: self.box_edit.setEnabled(self.region_combo.currentData() == "box"))
+        self.region_combo.addItem("A region I draw", "region")
+        # The regions saved for the movie, and the button that opens the Region window on the chosen one.
+        self.name_combo = QComboBox()
+        self.draw_button = QPushButton("Draw region…")
+        self.draw_button.clicked.connect(lambda: draw(self.name()))
+        self.region_combo.currentIndexChanged.connect(self._update)
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
         row.addWidget(self.region_combo)
-        row.addWidget(self.box_edit, 1)
+        row.addWidget(self.name_combo, 1)
+        row.addWidget(self.draw_button)
         self.setLayout(row)
+        self._update()
+
+    def _update(self):
+        # The region name and the button show only when a drawn region is followed.
+        for widget in (self.name_combo, self.draw_button):
+            widget.setVisible(self.region() == "region")
 
     def region(self):
         return self.region_combo.currentData()
 
+    def name(self):
+        """Return the chosen region name, or None when the movie has no saved region."""
+        return self.name_combo.currentText() or None
+
+    def set_names(self, names):
+        """List `names` and keep the chosen name when it is still among them."""
+        chosen = self.name()
+        self.name_combo.clear()
+        self.name_combo.addItems(names)
+        if chosen in names:
+            self.name_combo.setCurrentText(chosen)
+
     def arguments(self, prefix):
-        """Return the worker arguments. Raises ValueError when the box is not four whole numbers."""
+        """Return the worker arguments. Raises ValueError when a drawn region is followed but none is chosen."""
         args = [f"--{prefix}_region", self.region()]
-        if self.region() == "box":
-            parts = self.box_edit.text().replace(",", " ").split()
-            if len(parts) != 4 or not all(part.isdigit() for part in parts):
-                raise ValueError("Give the box as four whole numbers: x, y, width, height.")
-            args += [f"--{prefix}_box", *parts]
+        if self.region() == "region":
+            if self.name() is None:
+                raise ValueError("Draw a region on the movie first with Draw region….")
+            args += [f"--{prefix}_region_name", self.name()]
         return args
 
 
@@ -83,6 +104,8 @@ class AlignWindow(QMainWindow):
         self.setWindowTitle("Alignment")
         self.setMinimumSize(760, 700)
         self.mask_processes = []
+        # The number of positions of the movie, which names the region files of each position.
+        self.positions = 1
 
         self.tabs = QTabBar()
         for title in ("XYZ", "XY only", "Z only"):
@@ -185,7 +208,7 @@ class AlignWindow(QMainWindow):
         self.method_combo.addItem("Mask centre", "centroid")
         self.method_combo.currentIndexChanged.connect(self._update_visible)
         self._advanced_row("xy", "Method:", self.method_combo, HELP["method"])
-        self.xy_follow = FollowSettings()
+        self.xy_follow = FollowSettings(self._draw_region)
         self.xy_follow.region_combo.currentIndexChanged.connect(self._update_visible)
         self._advanced_row("image", "Follow:", self.xy_follow, HELP["xy_follow"])
         self.hold_check = QCheckBox("Hold the body in place with the embryo mask")
@@ -208,7 +231,7 @@ class AlignWindow(QMainWindow):
         self._advanced_row("rotation", "Largest turn (degrees):", self.angle_spin, HELP["angle"])
 
         self.form.addRow(self.z_heading)
-        self.z_follow = FollowSettings()
+        self.z_follow = FollowSettings(self._draw_region)
         self.z_follow.region_combo.currentIndexChanged.connect(self._update_visible)
         self._advanced_row("z", "Follow:", self.z_follow, HELP["z_follow"])
         self.span_spin = QSpinBox()
@@ -301,18 +324,21 @@ class AlignWindow(QMainWindow):
             try:
                 source = FrameSource(path)
                 names = list(source.channel_names[:source.C])
+                positions = source.P
                 source.close()
-                return path, names
+                return path, names, positions
             except Exception:
-                return path, []
+                return path, [], 1
 
         run_in_background(read, self._channels_ready, self)
         self._find_mask()
 
     def _channels_ready(self, result):
-        path, names = result
+        path, names, positions = result
         if path != Path(self.movie_edit.text().strip()).expanduser():
             return
+        self.positions = positions
+        self._find_regions()
         self.channel_combo.clear()
         self.channel_combo.addItems(names)
         # Start on a channel whose name looks like a nuclear marker.
@@ -342,6 +368,36 @@ class AlignWindow(QMainWindow):
         program, arguments = tool_command("mask-gui", ["--file", str(path), "--channel", str(max(0, self.channel_combo.currentIndex()))])
         process = QProcess(self)
         process.finished.connect(lambda *_: self._find_mask())
+        process.start(program, arguments)
+        self.mask_processes.append(process)
+
+    def _find_regions(self):
+        """List the regions saved next to the movie in both Follow settings."""
+        path = Path(self.movie_edit.text().strip()).expanduser()
+        names = region_names(path, self.positions) if path.is_file() else []
+        for follow in (self.xy_follow, self.z_follow):
+            follow.set_names(names)
+
+    def _draw_region(self, name):
+        """Open the Region window on the movie with the chosen channel and region, and wait until it closes. Every
+        change there is saved at once, so closing it is all that finishing needs."""
+        path = Path(self.movie_edit.text().strip()).expanduser()
+        if not path.is_file():
+            QMessageBox.warning(self, "Invalid movie", "Select an existing OME-TIFF or ND2 file.")
+            return
+        arguments = [str(path), "--channel", str(max(0, self.channel_combo.currentIndex()))]
+        if name is not None:
+            arguments += ["--name", name]
+        program, arguments = tool_command("region-gui", arguments)
+        process = QProcess(self)
+        self.setEnabled(False)
+
+        def closed(*_):
+            self.setEnabled(True)
+            self._find_regions()
+
+        process.finished.connect(closed)
+        process.errorOccurred.connect(closed)
         process.start(program, arguments)
         self.mask_processes.append(process)
 
@@ -386,7 +442,7 @@ class AlignWindow(QMainWindow):
                 if self.drop_check.isChecked():
                     args += ["--z_drop_above", str(self.drop_spin.value())]
         except ValueError as error:
-            QMessageBox.warning(self, "Invalid box", str(error))
+            QMessageBox.warning(self, "No region", str(error))
             return
         args += ["--fps", str(self.fps_spin.value())]
         if not self.enlarge_check.isChecked():

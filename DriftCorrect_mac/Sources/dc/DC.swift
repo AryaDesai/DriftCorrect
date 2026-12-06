@@ -53,24 +53,16 @@ func parseChannel(_ c: String?) -> (index: Int?, name: String?) {
     return Int(c).map { ($0, nil) } ?? (nil, c)
 }
 
-/// Read the region to follow from a `--…-region` option and a `--…-box` option. `prefix` is z or xy.
-func parseRegion(_ region: String?, box: String?, prefix: String, default fallback: FollowRegion) throws -> FollowRegion {
-    var parsed: FollowRegion?
-    if let b = box {
-        let v = b.split(separator: ",").map { Int($0.trimmingCharacters(in: .whitespaces)) }
-        guard v.count == 4, v.allSatisfy({ $0 != nil }), v[2]! > 0, v[3]! > 0 else {
-            throw ValidationError("--\(prefix)-box needs x,y,width,height in pixels")
-        }
-        parsed = .box(x: v[0]!, y: v[1]!, width: v[2]!, height: v[3]!)
-    }
+/// Read the region to follow from a `--…-region` option and a `--…-region-name` option. `prefix` is z or xy.
+func parseRegion(_ region: String?, name: String?, prefix: String, default fallback: FollowRegion) throws -> FollowRegion {
     switch region?.lowercased() {
-    case nil: return parsed ?? fallback
+    case nil: return fallback
     case "mask": return .embryoMask
     case "whole": return .wholeFrame
-    case "box":
-        guard let b = parsed else { throw ValidationError("--\(prefix)-region box needs --\(prefix)-box x,y,width,height") }
-        return b
-    default: throw ValidationError("--\(prefix)-region must be mask, whole or box")
+    case "region":
+        guard let name, !name.isEmpty else { throw ValidationError("--\(prefix)-region region needs --\(prefix)-region-name") }
+        return .region(name: name)
+    default: throw ValidationError("--\(prefix)-region must be mask, whole or region")
     }
 }
 
@@ -81,12 +73,12 @@ struct ZOptionGroup: ParsableArguments {
     var zChannel: String?
 
     @Option(name: [.customLong("z-region"), .customLong("z_region")],
-            help: "The part of the image to follow in z. It is whole for the whole frame (default), mask for the embryo mask, or box for the box that --z-box gives.")
+            help: "The part of the image to follow in z. It is whole for the whole frame (default), mask for the embryo mask, or region for the region that --z-region-name names.")
     var zRegion: String?
 
-    @Option(name: [.customLong("z-box"), .customLong("z_box")],
-            help: "A box over cells that should stay in the same slice, as x,y,width,height in pixels of the first timepoint.")
-    var zBox: String?
+    @Option(name: [.customLong("z-region-name"), .customLong("z_region_name")],
+            help: "A region drawn in the region window over cells that should stay in the same slice. It is read from <movie name>_regions/<name>.json next to the movie, or <name>_P<position>.json for a file with several positions.")
+    var zRegionName: String?
 
     @Option(name: [.customLong("z-drop-above"), .customLong("z_drop_above")],
             help: "Leave out timepoints whose movement from the last kept timepoint exceeds this many slices.")
@@ -103,7 +95,7 @@ struct ZOptionGroup: ParsableArguments {
             o.span = v
         }
         (o.channelIndex, o.channelName) = parseChannel(zChannel)
-        o.region = try parseRegion(zRegion, box: zBox, prefix: "z", default: .wholeFrame)
+        o.region = try parseRegion(zRegion, name: zRegionName, prefix: "z", default: .wholeFrame)
         if let limit = zDropAbove, !limit.isFinite || limit <= 0 {
             throw ValidationError("--z-drop-above must be a positive number of slices")
         }
@@ -123,12 +115,12 @@ struct XYOptionGroup: ParsableArguments {
     var xyChannel: String?
 
     @Option(name: [.customLong("xy-region"), .customLong("xy_region")],
-            help: "The part of the image that image matching follows. It is whole for the whole frame (default), mask for the embryo mask, or box for the box that --xy-box gives.")
+            help: "The part of the image that image matching follows. It is whole for the whole frame (default), mask for the embryo mask, or region for the region that --xy-region-name names.")
     var xyRegion: String?
 
-    @Option(name: [.customLong("xy-box"), .customLong("xy_box")],
-            help: "A box over cells that should stay still, as x,y,width,height in pixels of the first timepoint.")
-    var xyBox: String?
+    @Option(name: [.customLong("xy-region-name"), .customLong("xy_region_name")],
+            help: "A region drawn in the region window over cells that should stay still. It is read from <movie name>_regions/<name>.json next to the movie, or <name>_P<position>.json for a file with several positions.")
+    var xyRegionName: String?
 
     @Flag(name: [.customLong("xy-no-hold"), .customLong("xy_no_hold")],
           help: "Do not hold the body in place with the embryo mask. The frame can then slowly travel when the cells move through the body.")
@@ -157,7 +149,7 @@ struct XYOptionGroup: ParsableArguments {
     func make() throws -> XYMatchOptions {
         var o = XYMatchOptions()
         (o.channelIndex, o.channelName) = parseChannel(xyChannel)
-        o.region = try parseRegion(xyRegion, box: xyBox, prefix: "xy", default: .wholeFrame)
+        o.region = try parseRegion(xyRegion, name: xyRegionName, prefix: "xy", default: .wholeFrame)
         o.holdInPlace = !xyNoHold
         if let v = xySmoothing {
             guard v.isFinite, v >= 0 else { throw ValidationError("--xy-smoothing must be 0 or a positive number of timepoints") }
@@ -385,68 +377,6 @@ struct Accuracy: ParsableCommand {
         let start = Date()
         try AccuracyCheck.run(options: o, backend: backend.make(), context: consoleContext())
         print(String(format: "Finished in %.1f s", Date().timeIntervalSince(start)))
-    }
-}
-
-/// A rotated box in pixels. The centre is counted from the centre of the top left pixel, and a positive angle turns
-/// the box clockwise on screen, as `Rigid` does.
-struct RotatedBox {
-    var cx: Double, cy: Double, width: Double, height: Double, angle: Double
-
-    /// Return the pixels of a `width` by `height` image that lie inside the box, row by row.
-    func mask(width w: Int, height h: Int) -> [Bool] {
-        // Turn each pixel's offset from the centre into the box's own axes and compare it with the half sides.
-        let r = angle * .pi / 180, co = cos(r), si = sin(r)
-        var inside = [Bool](repeating: false, count: w * h)
-        for y in 0..<h {
-            for x in 0..<w {
-                let dx = Double(x) - cx, dy = Double(y) - cy
-                let along = dx * co + dy * si, across = -dx * si + dy * co
-                inside[y * w + x] = abs(along) <= width / 2 && abs(across) <= height / 2
-            }
-        }
-        return inside
-    }
-
-    /// Return the pixels of a `width` by `height` image that lie within half of `bandWidth` of a line through
-    /// `points`, row by row. Each point is given in the box's own axes, in pixels from the centre along the box's width
-    /// and along its height, so the line moves and turns with the box.
-    func bandMask(points: [(x: Double, y: Double)], bandWidth: Double, width w: Int, height h: Int) -> [Bool] {
-        // Place the points in the image by turning them with the box and adding the centre.
-        let r = angle * .pi / 180, co = cos(r), si = sin(r)
-        let placed = points.map { (x: cx + $0.x * co - $0.y * si, y: cy + $0.x * si + $0.y * co) }
-        let reach = bandWidth / 2
-        var inside = [Bool](repeating: false, count: w * h)
-        // Mark each pixel whose distance to the nearest point of a segment is at most half the band width. The nearest
-        // point is the pixel projected onto the segment, held at the segment's two ends.
-        for (a, b) in zip(placed, placed.dropFirst()) {
-            let ex = b.x - a.x, ey = b.y - a.y, length2 = ex * ex + ey * ey
-            // Only the pixels around the segment can be inside its part of the band.
-            let x0 = max(0, Int(floor(min(a.x, b.x) - reach))), x1 = min(w - 1, Int(ceil(max(a.x, b.x) + reach)))
-            let y0 = max(0, Int(floor(min(a.y, b.y) - reach))), y1 = min(h - 1, Int(ceil(max(a.y, b.y) + reach)))
-            guard x0 <= x1, y0 <= y1 else { continue }
-            for y in y0...y1 {
-                for x in x0...x1 {
-                    let px = Double(x) - a.x, py = Double(y) - a.y
-                    let t = length2 > 0 ? min(max((px * ex + py * ey) / length2, 0), 1) : 0
-                    let dx = px - t * ex, dy = py - t * ey
-                    if dx * dx + dy * dy <= reach * reach { inside[y * w + x] = true }
-                }
-            }
-        }
-        return inside
-    }
-
-    /// Return the box carried to the later timepoint by `step`, the transform that `XYMatch.match` returns, which
-    /// moves the later timepoint onto the earlier one. The box keeps its size.
-    func moved(by step: Rigid) -> RotatedBox {
-        let forward = step.inverse
-        let centre = forward.apply(x: cx, y: cy)
-        // Keep the angle between -180 and 180 degrees, with 180 standing for both ends.
-        var turned = (angle + forward.degrees + 180).truncatingRemainder(dividingBy: 360)
-        if turned < 0 { turned += 360 }
-        turned -= 180
-        return RotatedBox(cx: centre.x, cy: centre.y, width: width, height: height, angle: turned == -180 ? 180 : turned)
     }
 }
 

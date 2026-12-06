@@ -31,6 +31,7 @@ import numpy as np
 import image_match
 import z_drift
 from backend import get_backend
+from tracked_region import load_movie_regions
 from useful_functions import (
     ChannelMovies, FrameSource, content_box, covering_pad, detect_embryo_xy, get_threshold_params_for_timepoint, load_threshold_yaml, log,
     ome_metadata, ordered_map, physical_memory, pipeline_width, plane_times, progress, save_ome_tiff, shift_line, stem_without_ome,
@@ -58,10 +59,13 @@ def parse_args(argv=None):
     parser.add_argument("--xy_channel", help="The channel that image matching compares, given as a name or as an index "
                                              "that starts at 0. A nuclear marker is the best choice. The default is the "
                                              "threshold channel of the YAML file.")
-    parser.add_argument("--xy_region", choices=("whole", "mask", "box"), default="whole",
-                        help="The part of the image that image matching follows.")
-    parser.add_argument("--xy_box", nargs=4, type=int, metavar=("X", "Y", "WIDTH", "HEIGHT"),
-                        help="A box over cells that should stay still, in pixels of the first timepoint.")
+    parser.add_argument("--xy_region", choices=("whole", "mask", "region"), default="whole",
+                        help="The part of the image that image matching follows. region follows the region that "
+                             "--xy_region_name names.")
+    parser.add_argument("--xy_region_name",
+                        help="A region drawn in the region window over cells that should stay still. It is read from "
+                             "<movie name>_regions/<name>.json next to the movie, or <name>_P<position>.json for a "
+                             "file with several positions.")
     parser.add_argument("--xy_no_hold", action="store_true",
                         help="Do not hold the body in place with the embryo mask. The frame can then slowly travel "
                              "when the cells move through the body.")
@@ -78,10 +82,12 @@ def parse_args(argv=None):
     parser.add_argument("--z_correct", action="store_true", help="Correct z drift after the xy alignment.")
     parser.add_argument("--z_channel", help="The channel to follow in z, given as a name or as an index that starts at "
                                             "0. The default is the threshold channel of the YAML file.")
-    parser.add_argument("--z_region", choices=("whole", "mask", "box"), default="whole",
-                        help="The part of the image to follow in z.")
-    parser.add_argument("--z_box", nargs=4, type=int, metavar=("X", "Y", "WIDTH", "HEIGHT"),
-                        help="A box over cells that should stay in the same slice, in pixels of the first timepoint.")
+    parser.add_argument("--z_region", choices=("whole", "mask", "region"), default="whole",
+                        help="The part of the image to follow in z. region follows the region that --z_region_name "
+                             "names.")
+    parser.add_argument("--z_region_name",
+                        help="A region drawn in the region window over cells that should stay in the same slice. It "
+                             "is read like --xy_region_name.")
     parser.add_argument("--z_drop_above", type=float,
                         help="Leave out timepoints whose movement from the last kept timepoint exceeds this many slices.")
     parser.add_argument("--z_span", type=int, default=5,
@@ -116,15 +122,14 @@ def resolve_channel(value, names, count, fallback, label):
     return channel
 
 
-def follow_setting(region, box, label, width, height):
-    """Return the region setting that image_match.region takes, which is "whole", "mask" or the box."""
-    if region != "box":
+def follow_setting(region, name, label, movie_path, positions, frames):
+    """Return what the matching follows, which is "whole", "mask", or the drawn region of every position, one
+    `Region` per position. A region needs its name and a shape at every frame, and stops the run otherwise."""
+    if region != "region":
         return region
-    if box is None or min(box) < 0 or min(box[2:]) <= 0:
-        raise ValueError(f"Give the {label} box as X Y WIDTH HEIGHT with a positive width and height")
-    if box[0] + box[2] > width or box[1] + box[3] > height:
-        raise ValueError(f"The {label} box must be inside the image")
-    return tuple(box)
+    if not name:
+        raise ValueError(f"Give the name of the {label} region")
+    return load_movie_regions(movie_path, name, positions, frames)
 
 
 def describe_follow(follow):
@@ -132,7 +137,17 @@ def describe_follow(follow):
         return "the whole frame"
     if follow == "mask":
         return "the embryo mask"
-    return f"the box x {follow[0]}, y {follow[1]}, {follow[2]} × {follow[3]} px"
+    return f"the region {follow[0].name}"
+
+
+def followed_pixels(follow, mask, position, t, width, height):
+    """Return the pixels of timepoint `t`, counted from 0, of `position` that the matching compares, or None for
+    the whole frame. A drawn region gives the pixels inside its shape at that timepoint, which is placed in the
+    unaligned timepoint itself. `mask` is the embryo mask of that timepoint."""
+    if isinstance(follow, list):
+        y, x = np.mgrid[0:height, 0:width]
+        return follow[position].frames[t + 1].contains(x, y)
+    return image_match.region(follow, mask, width, height)
 
 
 def align(args):
@@ -173,9 +188,9 @@ def align(args):
         return names[c] if c < len(names) else f"ch{c}"
 
     xy_channel = resolve_channel(args.xy_channel, names, C, threshold_channel, "XY") if image else 0
-    xy_follow = follow_setting(args.xy_region, args.xy_box, "XY", X, Y) if image else "whole"
+    xy_follow = follow_setting(args.xy_region, args.xy_region_name, "XY", src_path, P, T) if image else "whole"
     z_channel = resolve_channel(args.z_channel, names, C, threshold_channel, "Z") if args.z_correct else 0
-    z_follow = follow_setting(args.z_region, args.z_box, "Z", X, Y) if args.z_correct else "whole"
+    z_follow = follow_setting(args.z_region, args.z_region_name, "Z", src_path, P, T) if args.z_correct else "whole"
     # The embryo mask is needed for the centroid method, to hold the body in place, and for matching that follows the
     # mask.
     centroid_method = args.xy_method == "centroid"
@@ -235,10 +250,8 @@ def align(args):
             unaligned = movies(p, False, Y, X)
             tracker = z_drift.Tracker(span=args.z_span, maximum_step=args.z_drop_above) if args.z_correct else None
             trackers.append(tracker)
-            # The previous timepoint for image matching, with its mask.
+            # The previous timepoint for image matching, with its mask and its index.
             previous = None
-            # The transform that moves the current timepoint onto the first one, which is the sum of the steps.
-            to_first = np.eye(3)
 
             def pass1(t, p=p, unaligned=unaligned):
                 frame = source.read_frame(t, p)
@@ -257,7 +270,7 @@ def align(args):
                         current = image_match.prepare(projection, xp)
                         cost = 0.0
                         if previous is not None:
-                            compared = image_match.region(xy_follow, previous[1], to_first, X, Y)
+                            compared = followed_pixels(xy_follow, previous[1], p, previous[2], X, Y)
                             step, cost = image_match.match(previous[0], current, compared, args.xy_max_angle, xp, nd)
                         moved_x, moved_y = image_match.apply(step, mid_x, mid_y)
                         line = (shift_line(moved_y - mid_y, moved_x - mid_x) + f"  angle={image_match.angle_of(step):+6.2f}"
@@ -275,21 +288,19 @@ def align(args):
                         line = shift_line(*now)
                     else:
                         line = ""
-                    on_first = to_first @ step
                     # Z correction compares each timepoint with earlier ones after moving it onto them in xy.
                     keep = True
                     if tracker:
-                        followed = image_match.region(z_follow, mask, on_first, X, Y)
+                        followed = followed_pixels(z_follow, mask, p, t, X, Y)
                         measured = tracker.add(lambda m, f=frame, r=followed: z_drift.describe(f, z_channel, r, m), step)
                         line += ("   " if line else "") + z_drift.line(measured)
                         keep = tracker.kept[-1] == t
                     log(line if keep else line + "  [dropped]")
                     # A dropped timepoint is not stored, so the next timepoint is matched to the last kept one.
                     if keep:
-                        to_first = on_first
                         boxes[p].append(box)
                         if image:
-                            previous = (current, mask)
+                            previous = (current, mask, t)
                             steps[p].append(step)
                             # The pose is the centre of the mask as (x, y). An empty mask has no centre.
                             poses[p].append((centre[1], centre[0]) if hold and mask is not None and mask.any() else None)

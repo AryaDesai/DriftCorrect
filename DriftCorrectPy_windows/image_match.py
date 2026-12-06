@@ -301,22 +301,16 @@ def within_band(line, band_width, x, y):
     return inside
 
 
-def region(follow, mask, to_first, width, height):
+def region(follow, mask, width, height):
     """Return the pixels of one timepoint that the matching compares, or None for the whole frame. `follow` is
-    "whole", "mask", or a box (x, y, width, height) in pixels of the first timepoint. `mask` is the embryo mask of
-    that timepoint. `to_first` moves that timepoint onto the first one, where the box was drawn."""
+    "whole" or "mask". `mask` is the embryo mask of that timepoint. A region drawn in the region window gives its
+    pixels through `RegionShape.contains` instead."""
     if follow == "whole":
         return None
-    if follow == "mask":
-        # Grow the mask by 12 pixels so that the edge of the tissue, which carries most of the pattern, is included.
-        if mask is None or mask.shape != (height, width):
-            return None
-        return dilate(np.asarray(mask, dtype=bool), 12)
-    # A pixel is in the region when its position on the first timepoint lies inside the box.
-    bx, by, bw, bh = follow
-    y, x = np.mgrid[0:height, 0:width]
-    px, py = apply(to_first, x, y)
-    return (px >= bx) & (px < bx + bw) & (py >= by) & (py < by + bh)
+    # Grow the mask by 12 pixels so that the edge of the tissue, which carries most of the pattern, is included.
+    if mask is None or mask.shape != (height, width):
+        return None
+    return dilate(np.asarray(mask, dtype=bool), 12)
 
 
 # The anchor

@@ -9,6 +9,8 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN/DriftCorrectApp" "$APP/Contents/MacOS/DriftCorrect"
 cp "$BIN/dc" build/dc
+# The app carries dc too, and passes it to the Region window, which tracks regions with `dc track-box`.
+cp "$BIN/dc" "$APP/Contents/MacOS/dc"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

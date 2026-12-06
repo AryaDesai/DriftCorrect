@@ -23,7 +23,7 @@ The voxel size comes from the movie. A movie without one gets a pixel size field
 Press H for the list of keys.
 
 Usage:
-    python region_window.py [movie] [--name NAME] [--channel CHANNEL] [--interpolate]
+    python region_window.py [movie] --channel CHANNEL [--name NAME] [--interpolate] [--dc DC]
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -51,7 +51,7 @@ from common_gui import Relay, line_edit
 from export_gui import MOVIE_FILTER
 from find_threshold import ProjectionSource
 from useful_functions import auto_contrast, stem_without_ome
-from tracked_region import RegionShape, RegionTracker, Region, _wrap_angle_deg
+from tracked_region import RegionShape, RegionTracker, Region, _wrap_angle_deg, region_names, region_path
 
 
 # Name of the region a movie starts with when it has no saved regions and no name is given.
@@ -449,7 +449,8 @@ class RegionWindow(QWidget):
     """Main window that opens a movie, steps through its frames and edits one of its regions."""
 
     def __init__(
-        self, movie_path: Path | None, channel: int, name: str | None = None, method: str = "track"
+        self, movie_path: Path | None, channel: int, name: str | None = None, method: str = "track",
+        track_command: list[str] = TRACK_BOX_COMMAND,
     ) -> None:
         """Build the window and open `movie_path` when given.
 
@@ -461,6 +462,7 @@ class RegionWindow(QWidget):
         `method` chooses how frames between keyframes get their region after every keyframe change. "track" runs
         `RegionTracker` over the whole movie, which takes about 0.1 s per frame on a Mac. "interpolate" fills them
         linearly, which is instant.
+        `track_command` is the program and the arguments that start `track-box`, as `RegionTracker` takes them.
         """
         super().__init__()
         self.setWindowTitle("Regions")
@@ -496,6 +498,7 @@ class RegionWindow(QWidget):
         self._region_name = name
         self._region: Region | None = None
         self._track_channel = channel
+        self._track_command = track_command
 
         # The image fills the window. Below it sit the open button, the frame slider, the frame number and the
         # button that shows the keys.
@@ -642,31 +645,15 @@ class RegionWindow(QWidget):
         if movie_path is not None:
             self._open(movie_path)
 
-    def _regions_folder(self) -> Path:
-        """Return the folder next to the open movie that holds its regions, `<movie name>_regions`."""
-        assert self._movie_path is not None
-        return self._movie_path.parent / f"{self._movie_name}_regions"
-
     def _region_path(self) -> Path:
-        """Return the file of the region being edited at the position shown. A file with several positions adds
-        `_P<position>` to the region name, as DriftCorrect names its other files of one position."""
-        assert self._source is not None and self._region_name is not None
-        suffix = f"_P{self._position}" if self._source.P > 1 else ""
-        return self._regions_folder() / f"{self._region_name}{suffix}.json"
+        """Return the file of the region being edited at the position shown."""
+        assert self._movie_path is not None and self._source is not None and self._region_name is not None
+        return region_path(self._movie_path, self._region_name, self._position, self._source.P)
 
     def _saved_names(self) -> list[str]:
         """Return the names of the regions saved for the open movie, in alphabetical order."""
-        assert self._source is not None
-        names = set()
-        for path in self._regions_folder().glob("*.json"):
-            stem = path.stem
-            # In a file with several positions, the name is the stem without its `_P<position>` ending.
-            if self._source.P > 1:
-                stem, _, position = stem.rpartition("_P")
-                if not stem or not position.isdigit():
-                    continue
-            names.add(stem)
-        return sorted(names)
+        assert self._movie_path is not None and self._source is not None
+        return region_names(self._movie_path, self._source.P)
 
     def _save(self) -> None:
         """Write the region to its file next to the movie, or show why the file could not be written.
@@ -1063,7 +1050,7 @@ class RegionWindow(QWidget):
         # The tracker uses the blur in the bar, its default rotation bound, and the channel the window was given,
         # at the position shown.
         tracker = RegionTracker(
-            self._movie_path, TRACK_BOX_COMMAND, blur_sigma=self._blur_box.value(), channel=self._track_channel,
+            self._movie_path, self._track_command, blur_sigma=self._blur_box.value(), channel=self._track_channel,
             position=self._position,
         )
         self._tracking = True
@@ -1104,9 +1091,15 @@ def main() -> None:
                                        f"or a new region named {DEFAULT_REGION_NAME}.")
     parser.add_argument("--interpolate", action="store_true",
                         help="Interpolate regions between keyframes instead of tracking them.")
+    parser.add_argument("--dc", type=Path,
+                        help="The dc tool of the Mac version, which tracks about 20 times faster than track_box.py. "
+                             "The Mac app passes the dc tool it carries. Without it, a Mac uses the dc tool built in "
+                             "DriftCorrect_mac, and other systems use track_box.py.")
     args = parser.parse_args()
+    track_command = [str(args.dc), "track-box"] if args.dc is not None else TRACK_BOX_COMMAND
     app = QApplication(sys.argv)
-    window = RegionWindow(args.movie, args.channel, args.name, method="interpolate" if args.interpolate else "track")
+    window = RegionWindow(args.movie, args.channel, args.name, method="interpolate" if args.interpolate else "track",
+                          track_command=track_command)
     window.show()
     sys.exit(app.exec())
 

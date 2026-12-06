@@ -164,6 +164,11 @@ public final class AlignPipeline {
         let midX = Double(src.x - 1) / 2, midY = Double(src.y - 1) / 2
         if let z = zopt { ctx.log("  Z correction: \(name(zChannel)) (index \(zChannel)), following \(describe(z.region))") }
 
+        // A drawn region is read for every position before anything runs, so a missing file or timepoint stops the
+        // run at once.
+        let xyShapes = centred ? nil : try RegionFiles.shapes(for: xy.region, movie: options.source, positions: P, frames: T)
+        let zShapes = try zopt.flatMap { try RegionFiles.shapes(for: $0.region, movie: options.source, positions: P, frames: T) }
+
         ctx.log("\n--- Pass 1: precomputing shifts ---")
         // With image matching, the step that moves each kept timepoint onto the kept one before it, and the pose of
         // the body.
@@ -185,10 +190,8 @@ public final class AlignPipeline {
         for p in 0..<P {
             ctx.log("\n  Embryo \(p)/\(P - 1):")
             let tracker = zopt.map { ZTracker(options: $0) }
-            // The previous timepoint for image matching, with its mask.
-            var previous: (frame: XYFrame, mask: Mask2D?)?
-            // The transform that moves the current timepoint onto the first one, which is the sum of the steps.
-            var toFirst = Rigid.identity
+            // The previous timepoint for image matching, with its mask and its index.
+            var previous: (frame: XYFrame, mask: Mask2D?, t: Int)?
             let unaligned = try movies.map {
                 try ChannelMovies(factory: $0, urls: movieURLs(input, p: p, aligned: false),
                                   width: src.x, height: src.y, fps: options.fps)
@@ -218,7 +221,7 @@ public final class AlignPipeline {
                     if let current = item.xy {
                         var cost = 0.0, weak = false
                         if let prev = previous {
-                            let region = XYMatch.region(xy.region, mask: prev.mask, toFirst: toFirst,
+                            let region = XYMatch.region(xy.region, mask: prev.mask, shape: xyShapes?[p][prev.t],
                                                         width: current.width, height: current.height)
                             let m = XYMatch.match(prev.frame, current, region: region, maximumAngle: xy.maximumAngle)
                             step = m.step; cost = m.cost; weak = m.weak
@@ -237,11 +240,10 @@ public final class AlignPipeline {
                         }
                         line = Masking.shiftLine(shift.dy, shift.dx)
                     }
-                    let onFirst = toFirst.after(step)
                     // Z correction compares each timepoint with earlier ones after moving it onto them in xy.
                     var keep = true
                     if let z = zopt, let tr = tracker {
-                        let region = XYMatch.region(z.region, mask: item.detection?.mask, toFirst: onFirst, width: src.x, height: src.y)
+                        let region = XYMatch.region(z.region, mask: item.detection?.mask, shape: zShapes?[p][t], width: src.x, height: src.y)
                         let measured = tr.add(step: step) {
                             ZDrift.describe(frame: item.frame, channel: zChannel, region: region, transform: $0)
                         }
@@ -251,10 +253,9 @@ public final class AlignPipeline {
                     ctx.log(keep ? line : line + "  [dropped]")
                     // A dropped timepoint is not stored, so the next timepoint is matched to the last kept one.
                     if keep {
-                        toFirst = onFirst
                         boxes[p].append(item.box)
                         if let current = item.xy {
-                            previous = (current, item.detection?.mask)
+                            previous = (current, item.detection?.mask, t)
                             steps[p].append(step)
                             // The pose is the centre of the mask. An empty mask has no centre.
                             let found = xy.holdInPlace ? item.detection.flatMap { $0.mask?.bits.contains(true) == true ? $0 : nil } : nil
@@ -395,7 +396,7 @@ public final class AlignPipeline {
         switch r {
         case .wholeFrame: return "the whole frame"
         case .embryoMask: return "the embryo mask"
-        case .box(let x, let y, let w, let h): return "the box x \(x), y \(y), \(w) × \(h) px"
+        case .region(let name): return "the region \(name)"
         }
     }
 }

@@ -38,6 +38,22 @@ FFMPEG_DIR="$HOME/Library/Application Support/DriftCorrect"
 mkdir -p "$FFMPEG_DIR"
 install -m 755 "$INSTALL_TMP"/wheel/imageio_ffmpeg/binaries/ffmpeg-* "$FFMPEG_DIR/ffmpeg"
 
+# Install the Python version of DriftCorrect, which the app runs for the Region window. uv installs Python 3.12 and the
+# packages that uv.lock pins into the support folder, so nothing outside it changes and no administrator access is
+# needed. The installer of uv is told not to change the shell profile.
+SUPPORT_DIR="$HOME/Library/Application Support/DriftCorrect"
+curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="$SUPPORT_DIR/uv" UV_NO_MODIFY_PATH=1 sh
+# Download the source of the release that was just installed, so the Python code matches the app, and replace any
+# earlier copy.
+curl -fL "https://github.com/AryaDesai/DriftCorrect/archive/refs/tags/$TAG.tar.gz" -o "$INSTALL_TMP/source.tar.gz"
+rm -rf "$SUPPORT_DIR/python"
+mkdir -p "$SUPPORT_DIR/python"
+tar -xzf "$INSTALL_TMP/source.tar.gz" -C "$SUPPORT_DIR/python" --strip-components 1
+# Create the Python environment in python/.venv with exactly the locked packages. uv uses only a Python that it installs
+# itself in the support folder, so removing another Python from the Mac later cannot break the environment.
+UV_PYTHON_INSTALL_DIR="$SUPPORT_DIR/uv/python" UV_PYTHON_PREFERENCE=only-managed \
+    "$SUPPORT_DIR/uv/uv" sync --locked --project "$SUPPORT_DIR/python"
+
 echo "Installed. Launch DriftCorrect from your Applications folder."
 # Launch the newly installed application.
 open "$HOME/Applications/DriftCorrect.app"

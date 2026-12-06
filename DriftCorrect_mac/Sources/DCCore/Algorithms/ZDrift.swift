@@ -6,8 +6,9 @@ public enum FollowRegion: Equatable, Sendable {
     case wholeFrame
     /// The embryo mask from the threshold YAML file, which is the mask that the centroid alignment uses.
     case embryoMask
-    /// A box over cells that should stay still. The box is in pixels of the first timepoint before the alignment.
-    case box(x: Int, y: Int, width: Int, height: Int)
+    /// A region drawn in the region window over cells that should stay still, read from the files that
+    /// `RegionFiles` names. Its shape at each timepoint lies in that timepoint before the alignment.
+    case region(name: String)
 }
 
 /// The data that z correction keeps of one timepoint, which is a reduced copy of the channel it follows.

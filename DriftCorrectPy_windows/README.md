@@ -41,7 +41,7 @@ The **Method** under Advanced options chooses how the xy movement is found.
 
 To place the body by the mask and also remove turns, choose image matching, keep **Hold the body in place with the embryo mask** on, and set the averaging to 0.
 
-Image matching can follow the whole frame, the embryo mask, or a box given as `x, y, width, height` in pixels of the first timepoint.
+Image matching can follow the whole frame, the embryo mask, or a region drawn on the movie. Draw region… opens the Region window on the movie with the chosen channel. There you draw a box or a band at a few keyframes, and the window tracks it over the other frames and saves it next to the movie in `<movie name>_regions`. The alignment then follows the cells inside that region at every timepoint.
 
 The z correction runs after the xy alignment. It compares the stack of each timepoint with the stack of the timepoint before it and with the one five timepoints earlier, and then moves whole slices. It does not interpolate between slices. Empty slices are added so that no slice is lost and a table `…_shifts.csv` records what was measured and applied at every timepoint.
 

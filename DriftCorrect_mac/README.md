@@ -31,9 +31,9 @@ The first build downloads Yams (YAML) and swift-argument-parser from GitHub.
 ```bash
 dc convert /path/to/nd2_folder [--output_dir DIR] [--position 0] [--parallel false] [--concat_only]
 dc align P0_concat.ome.tif --yaml P0_Venus_threshold.yaml [--fps 2] [--no_enlarge_canvas] [--low_memory]
-dc align P0_concat.ome.tif --yaml P0_Venus_threshold.yaml [--xy-channel NAME] [--xy-region whole|mask|box] [--xy-box x,y,width,height]
+dc align P0_concat.ome.tif --yaml P0_Venus_threshold.yaml [--xy-channel NAME] [--xy-region whole|mask|region] [--xy-region-name NAME]
 dc align P0_concat.ome.tif --yaml P0_Venus_threshold.yaml --xy-method centroid
-dc align P0_concat.ome.tif --yaml P0_Venus_threshold.yaml --z-correct [--z-channel NAME] [--z-region whole|mask|box] [--z-box x,y,width,height]
+dc align P0_concat.ome.tif --yaml P0_Venus_threshold.yaml --z-correct [--z-channel NAME] [--z-region whole|mask|region] [--z-region-name NAME]
 dc correct-z P0_concat_xy.ome.tif [--z-channel NAME] [--yaml P0_Venus_threshold.yaml] [--no_enlarge_stack] [--low_memory]
 dc export P0_concat_xy_z.ome.tif [--channel NAME] [--slice 9] [--compare P0_concat.ome.tif] [--fps 2] [--contrast movie|frame] [--codec hevc|h264] [--quality 65]
 dc nd2-info file.nd2 --checksums          # metadata and frame checksums as JSON
@@ -62,7 +62,7 @@ Image matching is how the Align tool measures drift in xy and in z. It compares 
 
 The later image is slid over the earlier one, and in xy it is also turned by candidate angles. For every offset, the tool takes the pixels that both images hold inside the region it follows, scales both sides to the same mean so that bleaching does not count, and adds up the absolute differences. That divided by the sum of both images is the mismatch, which is 0 for identical images and 1 for images with nothing in common. The offset with the smallest mismatch is estimated to be the movement between timepoints. A turn is accepted only when it lowers the mismatch by a clear margin compared with no turn.
 
-The region can be the whole frame, the embryo mask, or a box that you draw over cells that should stay still. The embryo mask needs the threshold YAML file from the Mask tool. A box is drawn on the first timepoint before the alignment and the tool moves it along with the tissue.
+The region can be the whole frame, the embryo mask, or a region drawn over cells that should stay still. The embryo mask needs the threshold YAML file from the Mask tool. A drawn region is made in the Region window, which saves a box or a band at every timepoint in `<movie name>_regions` next to the movie, and the alignment follows the cells inside it at each timepoint. Draw region… opens the Region window on the movie with the chosen channel and region, and the Align window waits until it closes. The Region window is the Python one, which `install_mac.sh` installs, and it tracks with the `dc` tool inside the app.
 
 A match is marked `[weak match]` in the log when it is not clearly better than a wrong placement. The search tries many placements of the same two timepoints, and most of them are wrong, so the median of their mismatches is the mismatch of two images that do not match. A match is weak when its mismatch is above 0.65 of that median. The mismatch of images that do not match depends on the pattern, and it is much lower for membranes than for nuclei, so the limit is taken from the two timepoints themselves. A weak timepoint is worth a look, because a wrong step moves every later timepoint by the same amount.
 
@@ -120,7 +120,7 @@ The output can be much deeper than the input when the embryo was centred again s
 ### Settings
 
 - The z channel is the channel whose pattern the tool follows. A nuclear marker is the best choice, because its pattern stays the same while a reporter that oscillates changes from one timepoint to the next. The app selects a channel whose name looks like a nuclear marker when the file has one.
-- The region is the part of the image that should stay in the same slice, as the section "Image matching" describes. The default is the whole frame. Different parts of an embryo can move differently in z, so the whole frame and the embryo mask can give different answers. On the command line the box is `--z-box x,y,width,height` in pixels of the first timepoint.
+- The region is the part of the image that should stay in the same slice, as the section "Image matching" describes. The default is the whole frame. Different parts of an embryo can move differently in z, so the whole frame and the embryo mask can give different answers. On the command line a drawn region is `--z-region region --z-region-name NAME`.
 - **Drop time points with large shifts** leaves out every timepoint that moved more than **Maximum shift (slices)** from the last kept timepoint. On the command line it is `--z-drop-above 5`. The other timepoints are aligned in xy and z as if the dropped ones were never recorded. When the tissue stays at the new depth, only the first timepoint after the move is dropped. The aligned and unaligned movies leave out the same timepoints, and the input file does not change.
 
 ### Outputs

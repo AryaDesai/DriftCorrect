@@ -160,7 +160,8 @@ public enum ZReport {
 enum ZPass {
     /// Measure every timepoint of one position in the order of time and return the tracker that holds the result.
     /// The frames are not moved in xy. The embryo mask needs the threshold settings and a compute backend.
-    static func measure(source src: FrameSource, position p: Int, options: ZCorrectionOptions, channel: Int,
+    /// `shapes` holds the shape of a drawn region at every timepoint when `options` follows one, and is nil otherwise.
+    static func measure(source src: FrameSource, position p: Int, options: ZCorrectionOptions, channel: Int, shapes: [RegionShape]?,
                         thresholds: ThresholdConfig?, backend: ComputeBackend?, cache: FrameCache?,
                         context ctx: RunContext) throws -> ZTracker {
         if let limit = options.maximumStep, !limit.isFinite || limit <= 0 {
@@ -168,7 +169,7 @@ enum ZPass {
         }
         let meta = src.metadata(position: p)
         if options.region == .embryoMask && (thresholds == nil || backend == nil) {
-            throw DCError("Following the embryo mask needs a threshold YAML file. Give one, or follow the whole frame or a box.")
+            throw DCError("Following the embryo mask needs a threshold YAML file. Give one, or follow the whole frame or a drawn region.")
         }
         let tracker = ZTracker(options: options)
         let T = src.t
@@ -179,7 +180,7 @@ enum ZPass {
             if options.region == .embryoMask, let cfg = thresholds, let b = backend {
                 mask = try Detection.computeShift(frame: frame, params: try cfg.params(forTimepoint: t), backend: b).mask
             }
-            let region = XYMatch.region(options.region, mask: mask, toFirst: .identity, width: frame.x, height: frame.y)
+            let region = XYMatch.region(options.region, mask: mask, shape: shapes?[t], width: frame.x, height: frame.y)
             let d = ZDrift.describe(frame: frame, channel: channel, region: region)
             cache?.put(p * T + t, frame)
             return d
@@ -245,7 +246,9 @@ public enum ZCorrectPipeline {
         ctx.log("\n--- Pass 1: measuring z drift ---")
         let T = src.t
         let cache = FrameCache(enabled: !options.lowMemory && FrameCache.fits(bytes: src.frameBytes * T))
-        let tracker = try ZPass.measure(source: src, position: p, options: options.z, channel: channel, thresholds: cfg,
+        // A drawn region is read before anything runs, so a missing file or timepoint stops the run at once.
+        let shapes = try RegionFiles.shapes(for: options.z.region, movie: options.input, positions: src.positions, frames: T)?[p]
+        let tracker = try ZPass.measure(source: src, position: p, options: options.z, channel: channel, shapes: shapes, thresholds: cfg,
                                         backend: backend, cache: cache, context: ctx)
         let plan = tracker.plan(pad: options.enlargeStack)
         for line in ZReport.summary(steps: tracker.steps, plan: plan, z: src.z) { ctx.log(line) }

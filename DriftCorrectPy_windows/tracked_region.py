@@ -14,10 +14,12 @@ import json
 import math
 from pathlib import Path
 import subprocess
+from typing import Any
 
 import numpy as np
 
 from image_match import within_band
+from useful_functions import stem_without_ome
 
 
 def _wrap_angle_deg(angle_deg: float) -> float:
@@ -281,7 +283,7 @@ class Region:
         data = json.loads(path.read_text(encoding="utf-8"))
 
         # A shape saved without a band, such as any shape saved before bands existed, loads as a box.
-        def parse_shape(item: dict[str, object]) -> RegionShape:
+        def parse_shape(item: dict[str, Any]) -> RegionShape:
             return RegionShape(
                 cx=float(item["cx_px"]),
                 cy=float(item["cy_px"]),
@@ -311,6 +313,53 @@ class Region:
             blur_sigma=float(data.get("blur_sigma", 0.0)),
             maximum_angle=float(data.get("maximum_angle", 0.0)),
         )
+
+
+def region_path(movie_path: Path, name: str, position: int, positions: int) -> Path:
+    """Return the file of the region `name` drawn on `movie_path` at `position`, counted from 0.
+
+    Regions are saved in the folder `<movie name>_regions` next to the movie. A movie with several `positions` adds
+    `_P<position>` to the region name, as DriftCorrect names its other files of one position.
+    """
+    suffix = f"_P{position}" if positions > 1 else ""
+    return movie_path.parent / f"{stem_without_ome(movie_path)}_regions" / f"{name}{suffix}.json"
+
+
+def region_names(movie_path: Path, positions: int) -> list[str]:
+    """Return the names of the regions saved for `movie_path`, in alphabetical order.
+
+    In a movie with several `positions`, a name counts once however many positions it was drawn on.
+    """
+    names = set()
+    for path in region_path(movie_path, "", 0, positions).parent.glob("*.json"):
+        stem = path.stem
+        # The name is the stem without its `_P<position>` ending.
+        if positions > 1:
+            stem, _, position = stem.rpartition("_P")
+            if not stem or not position.isdigit():
+                continue
+        names.add(stem)
+    return sorted(names)
+
+
+def load_movie_regions(movie_path: Path, name: str, positions: int, frames: int) -> list[Region]:
+    """Load the region `name` of each of the `positions` of `movie_path`, one per position in order.
+
+    Each region must have a shape at every frame from 1 to `frames`. A missing file or frame raises `ValueError`
+    that names it, so a run that needs the region stops before it starts.
+    """
+    regions = []
+    for position in range(positions):
+        path = region_path(movie_path, name, position, positions)
+        if not path.is_file():
+            raise ValueError(f"The region {name} has no file {path}. Draw it first.")
+        region = Region.load(path)
+        missing = [frame for frame in range(1, frames + 1) if frame not in region.frames]
+        if missing:
+            raise ValueError(f"The region in {path} has no shape at frames {missing[0]}..{missing[-1]}. Track or "
+                             "interpolate it over the whole movie.")
+        regions.append(region)
+    return regions
 
 
 class RegionTracker:

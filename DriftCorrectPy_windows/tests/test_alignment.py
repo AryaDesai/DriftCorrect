@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import centroid_align_xy
 import image_match
 import z_drift
+from tracked_region import Region, RegionShape, region_path
 from useful_functions import content_box, detect_embryo_xy, find_largest_mask_xy, normalize_threshold_params, save_ome_tiff
 
 SIZE, DEPTH, SLICES, BASE = 160, 44, 14, 14
@@ -150,7 +151,13 @@ def test_image_matching_with_z_correction(tmp_path):
     offsets = [0, 2, 2, -1]
     moves = [(0, 0), (6, -5), (-8, 11), (-7, 12)]
     yaml = write_movie(tmp_path, offsets, moves)
-    for region in (["--xy_region", "whole"], ["--xy_region", "mask"], ["--xy_region", "box", "--xy_box", "40", "40", "80", "80"]):
+    # A drawn region over pixels 40 to 119 of the first timepoint that moves with the scene, as tracking finds it.
+    tif = yaml.parent / "P0_concat.ome.tif"
+    region = Region(name="cells", movie="P0_concat", voxel_x_um=0.43, voxel_y_um=0.43, start_frame=1,
+                    end_frame=len(moves))
+    region.frames = {t + 1: RegionShape(79.5 + dx, 79.5 + dy, 80.0, 80.0) for t, (dy, dx) in enumerate(moves)}
+    region.save(region_path(tif, "cells", 0, 1))
+    for region in (["--xy_region", "whole"], ["--xy_region", "mask"], ["--xy_region", "region", "--xy_region_name", "cells"]):
         out, shifts = run(yaml, "--xy_no_hold", "--z_correct", *region)
         # Every timepoint moves back onto the first one, in xy and in z.
         # The stacks start at different depths, so their projections differ slightly and the shift is found to

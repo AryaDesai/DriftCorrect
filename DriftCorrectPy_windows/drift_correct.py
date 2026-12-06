@@ -1,7 +1,7 @@
 """Entry point for the drift-correction tools.
 
 With no arguments it opens the launcher. "--tool MODE [ARGS…]" runs one tool:
-a window (convert-gui, mask-gui, align-gui, export-gui) or a worker process
+a window (convert-gui, mask-gui, align-gui, export-gui, region-gui) or a worker process
 that a window starts (convert-worker, align-worker, export-worker). Workers take the same arguments as
 their scripts.
 """
@@ -11,10 +11,11 @@ their scripts.
 import argparse
 import sys
 
-GUI_MODES = ("convert-gui", "mask-gui", "align-gui", "export-gui")
+GUI_MODES = ("convert-gui", "mask-gui", "align-gui", "export-gui", "region-gui")
 WORKER_MODES = ("convert-worker", "align-worker", "export-worker")
 
-# The Mask window is not in the launcher. The Alignment window opens it when a run needs the embryo mask.
+# The Mask and Region windows are not in the launcher. The Alignment window opens the Mask window when a run needs the
+# embryo mask, and the Region window when a run follows a region drawn on the movie.
 TOOLS = (
     ("Convert ND2 to TIFF", "convert-gui"),
     ("Align movie", "align-gui"),
@@ -103,6 +104,8 @@ def entry_point(mode):
         from centroid_align_xy_gui import main
     elif mode == "export-gui":
         from export_gui import main
+    elif mode == "region-gui":
+        from region_window import main
     elif mode == "convert-worker":
         from nd2_to_tif import main
     elif mode == "align-worker":
@@ -125,7 +128,7 @@ def main():
     else:
         options = parser.parse_args()
         remaining = []
-    if remaining and options.tool not in WORKER_MODES + ("mask-gui",):
+    if remaining and options.tool not in WORKER_MODES + ("mask-gui", "region-gui"):
         parser.error("unrecognized arguments: " + " ".join(remaining))
     sys.argv = [sys.argv[0], *remaining]
     code = entry_point(options.tool)()

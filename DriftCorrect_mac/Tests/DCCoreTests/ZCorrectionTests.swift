@@ -73,6 +73,18 @@ final class ZCorrectionTests: XCTestCase {
 
     /// Write a movie with the given stack offsets and xy moves. With `stage`, the offsets are also recorded as stage
     /// positions.
+    /// Write a region named `name` for `movie` as the Region window saves it, with a box of `size` pixels whose
+    /// centre sits at `centres[t]` at each timepoint.
+    func writeRegion(_ name: String, movie: URL, centres: [(x: Double, y: Double)], size: Double) throws {
+        var frames: [String: Any] = [:]
+        for (t, c) in centres.enumerated() {
+            frames[String(t + 1)] = ["cx_px": c.x, "cy_px": c.y, "width_px": size, "height_px": size, "angle_deg": 0.0]
+        }
+        let file = RegionFiles.url(movie: movie, name: name, position: 0, positions: 1)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: ["name": name, "frames": frames]).write(to: file)
+    }
+
     func writeMovie(_ name: String, offsets: [Int], moves: [(Int, Int)]? = nil, stage: Bool) throws -> URL {
         let url = tmp.appendingPathComponent(name)
         var meta = ImageMetadata(channelNames: ["nuc"], physicalSizeX: 0.43, physicalSizeY: 0.43, physicalSizeZ: 2, timeIncrement: 240)
@@ -130,7 +142,9 @@ final class ZCorrectionTests: XCTestCase {
         for stage in [false, true] {
             let url = try writeMovie("m\(stage).ome.tif", offsets: offsets, stage: stage)
             let src = try TIFFSource(url: url)
-            for region in [FollowRegion.wholeFrame, .box(x: 50, y: 50, width: 64, height: 64)] {
+            // A region over pixels 50 to 113 that stays in place, because the scene does not move in xy.
+            try writeRegion("cells", movie: url, centres: Array(repeating: (x: 81.5, y: 81.5), count: offsets.count), size: 64)
+            for region in [FollowRegion.wholeFrame, .region(name: "cells")] {
                 var o = ZCorrectOptions(input: url)
                 o.z.region = region
                 let r = try ZCorrectPipeline.run(options: o, backend: CPUBackend(), context: .silent())
@@ -460,7 +474,9 @@ final class ZCorrectionTests: XCTestCase {
         let moves = [(0, 0), (4, -3), (9, 2), (-12, 15), (-10, 14)]
         let tif = try writeMovie("P0_concat.ome.tif", offsets: [0, 0, 0, 0, 0], moves: moves, stage: false)
         let yaml = try writeYAML(for: tif)
-        for region in [FollowRegion.wholeFrame, .embryoMask, .box(x: 40, y: 40, width: 80, height: 80)] {
+        // A region over pixels 40 to 119 of the first timepoint that moves with the scene, as tracking finds it.
+        try writeRegion("cells", movie: tif, centres: moves.map { (x: 79.5 + Double($0.1), y: 79.5 + Double($0.0)) }, size: 80)
+        for region in [FollowRegion.wholeFrame, .embryoMask, .region(name: "cells")] {
             var opts = AlignOptions(source: tif, yaml: yaml)
             opts.xyMatching.region = region
             opts.xyMatching.holdInPlace = false

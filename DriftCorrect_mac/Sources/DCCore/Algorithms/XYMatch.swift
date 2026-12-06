@@ -295,8 +295,9 @@ public enum XYMatch {
     }
 
     /// Return the pixels of one timepoint that the matching compares, or nil for the whole frame. `mask` is the
-    /// embryo mask of that timepoint. `toFirst` moves that timepoint onto the first one, where the box was drawn.
-    public static func region(_ follow: FollowRegion, mask: Mask2D?, toFirst: Rigid, width w: Int, height h: Int) -> [Bool]? {
+    /// embryo mask of that timepoint, and `shape` is the shape of the drawn region at that timepoint, which the run
+    /// reads from the region files before it starts.
+    public static func region(_ follow: FollowRegion, mask: Mask2D?, shape: RegionShape?, width w: Int, height h: Int) -> [Bool]? {
         switch follow {
         case .wholeFrame:
             return nil
@@ -304,16 +305,9 @@ public enum XYMatch {
             // Grow the mask by 12 pixels so that the edge of the tissue, which carries most of the pattern, is included.
             guard let m = mask, m.width == w, m.height == h else { return nil }
             return ZDrift.dilate(m.bits, w: w, h: h, radius: 12)
-        case .box(let bx, let by, let bw, let bh):
-            // A pixel is in the region when its position on the first timepoint lies inside the box.
-            var out = [Bool](repeating: false, count: w * h)
-            for y in 0..<h {
-                for x in 0..<w {
-                    let p = toFirst.apply(x: Double(x), y: Double(y))
-                    out[y * w + x] = p.x >= Double(bx) && p.x < Double(bx + bw) && p.y >= Double(by) && p.y < Double(by + bh)
-                }
-            }
-            return out
+        case .region:
+            // The shape lies in the unaligned timepoint itself, so its pixels are the pixels it covers.
+            return shape?.mask(width: w, height: h)
         }
     }
 }

@@ -35,6 +35,8 @@ bash install_mac.sh
 
 The script installs Apple's command-line tools if needed, downloads the project,
 builds the app, and opens it. If Apple's installation dialog appears, you can complete it/click yes/whatever and the script continues automatically. The app is installed in `~/Applications`.
+The script also installs uv, Python and the Python version of DriftCorrect, about 500 MB, in
+`~/Library/Application Support/DriftCorrect`, because the app runs its Region window from there.
 
 Run the same commands again to update either version.
 
