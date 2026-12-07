@@ -89,7 +89,8 @@ class RotatedBox:
 
 def track_box(source: FrameSource, order: list[int], box: RotatedBox, channel: int, position: int,
               maximum_angle: float, sigma: float, backend: object, emit: Callable[[int, "RotatedBox", float], None],
-              band: list[tuple[float, float]] | None = None, band_width: float = 0.0) -> None:
+              band: list[tuple[float, float]] | None = None, band_width: float = 0.0,
+              frame_cache: dict[int, image_match.Frame] | None = None) -> None:
     """Carry `box` from the first timepoint of `order` along the rest and call `emit(t, box, cost)` for each one.
 
     `order` holds the timepoints to visit, counted from 1, and `box` is the box at the first of them.
@@ -103,6 +104,8 @@ def track_box(source: FrameSource, order: list[int], box: RotatedBox, channel: i
     `band` is a line of at least two points in the box's own axes, in pixels. With it, the matching uses the pixels
     within half of `band_width` of the line instead of the whole box. A larger `band_width` covers more tissue on
     both sides of the line. `None` matches the whole box and ignores `band_width`.
+    `frame_cache` maps 1-based timepoints to already prepared frames so repeated runs reuse them without re-reading
+    or re-blurring the movie. `None` disables caching.
     The first timepoint is emitted with a cost of 0. A timepoint with no valid match raises `TrackBoxError` after
     the boxes before it have been emitted.
     """
@@ -111,10 +114,15 @@ def track_box(source: FrameSource, order: list[int], box: RotatedBox, channel: i
     # Project one timepoint over z, blur it into an outline when asked, and prepare it for matching. The blur adds
     # a small floor so that dark pixels outside the tissue still count as data.
     def prepared(t: int) -> image_match.Frame:
+        if frame_cache is not None and t in frame_cache:
+            return frame_cache[t]
         image = backend.max_project(source.read_frame(t - 1, position), channel)
         if sigma > 0:
             image = backend.gaussian(image, sigma) + np.float32(1e-3)
-        return image_match.prepare(image, xp=xp)
+        frame = image_match.prepare(image, xp=xp)
+        if frame_cache is not None:
+            frame_cache[t] = frame
+        return frame
 
     # Match each timepoint with the one before it inside the current box, or inside the band when one is given,
     # then carry the box along.

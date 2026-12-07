@@ -105,11 +105,32 @@ public enum XYMatch {
         return out
     }
 
+    /// Return the tight half-open bounding box `[y0, y1) x [x0, x1)` of valid region pixels in `a`, or `nil` when none exist.
+    static func regionBounds(_ a: XYFrame.Level, region: [Bool]) -> (y0: Int, y1: Int, x0: Int, x1: Int)? {
+        let w = a.w, h = a.h
+        var y0 = h, y1 = 0, x0 = w, x1 = 0
+        for y in 0..<h {
+            let row = y * w
+            for x in 0..<w {
+                let i = row + x
+                if region[i] && a.valid[i] {
+                    if y < y0 { y0 = y }
+                    if y + 1 > y1 { y1 = y + 1 }
+                    if x < x0 { x0 = x }
+                    if x + 1 > x1 { x1 = x + 1 }
+                }
+            }
+        }
+        return y0 < y1 && x0 < x1 ? (y0, y1, x0, x1) : nil
+    }
+
     /// The mismatch when `b` is moved by (dy, dx) onto `a`, so that pixel (y, x) of `a` meets pixel (y - dy, x - dx)
     /// of `b`. Both sides are first scaled to the same mean so that a change in brightness does not count.
-    static func cost(_ a: XYFrame.Level, _ b: XYFrame.Level, region: [Bool], regionCount: Int, dy: Int, dx: Int) -> Double {
+    static func cost(_ a: XYFrame.Level, _ b: XYFrame.Level, region: [Bool], regionCount: Int, dy: Int, dx: Int,
+                     bounds: (y0: Int, y1: Int, x0: Int, x1: Int)? = nil) -> Double {
         let w = a.w, h = a.h
-        let y0 = max(0, dy), y1 = min(h, h + dy), x0 = max(0, dx), x1 = min(w, w + dx)
+        let box = bounds ?? (0, h, 0, w)
+        let y0 = max(box.y0, dy), y1 = min(box.y1, h + dy), x0 = max(box.x0, dx), x1 = min(box.x1, w + dx)
         if y0 >= y1 || x0 >= x1 { return .infinity }
         var n = 0, sa = 0.0, sb = 0.0
         for y in y0..<y1 {
@@ -169,6 +190,12 @@ public enum XYMatch {
     static func search(_ la: XYFrame.Level, _ lb: XYFrame.Level, region: [Bool], regionCount: Int,
                        cy: Int, cx: Int, ry: Int, rx: Int, tried: UnsafeMutablePointer<[Double]>? = nil) -> (dy: Int, dx: Int, cost: Double) {
         let rows = Array((cy - ry)...(cy + ry))
+        guard regionCount > 0, let bounds = regionBounds(la, region: region) else {
+            if let tried {
+                tried.pointee += [Double](repeating: .infinity, count: rows.count * (2 * rx + 1))
+            }
+            return (0, 0, .infinity)
+        }
         var rowBest = [(dy: Int, dx: Int, cost: Double)](repeating: (0, 0, .infinity), count: rows.count)
         // Each row keeps its own list of costs, because the rows run at the same time.
         var rowCosts = [[Double]](repeating: [], count: rows.count)
@@ -177,7 +204,7 @@ public enum XYMatch {
                 Parallel.forEach(rows.count) { k in
                     var m = (dy: rows[k], dx: 0, cost: Double.infinity)
                     for dx in (cx - rx)...(cx + rx) {
-                        let c = cost(la, lb, region: region, regionCount: regionCount, dy: rows[k], dx: dx)
+                        let c = cost(la, lb, region: region, regionCount: regionCount, dy: rows[k], dx: dx, bounds: bounds)
                         if c < m.cost { m = (rows[k], dx, c) }
                         if tried != nil { costs[k].append(c) }
                     }

@@ -385,11 +385,14 @@ class RegionTracker:
     def __init__(
         self,
         movie_path: Path,
-        command: list[str],
+        command: list[str] | None = None,
         blur_sigma: float = 12.0,
         maximum_angle: float = 10.0,
         channel: int = 0,
         position: int = 0,
+        source: object | None = None,
+        backend: object | None = None,
+        frame_cache: dict[int, object] | None = None,
     ) -> None:
         # Reject negative matching settings before any run starts.
         if blur_sigma < 0:
@@ -402,6 +405,9 @@ class RegionTracker:
         self.maximum_angle = float(maximum_angle)
         self.channel = channel
         self.position = position
+        self.source = source
+        self.backend = backend
+        self.frame_cache = frame_cache
 
     def _track_run(
         self,
@@ -413,10 +419,59 @@ class RegionTracker:
     ) -> None:
         """Run `track-box` along `frame_order` from `start_shape` and write each box into `shapes` and `costs`.
 
-        `track-box` prints one JSON line per frame as soon as the box there is found, so the boxes before a frame that
-        fails to match remain in both dictionaries when the error is raised. `tick` is called once for every frame
-        after the first.
+        When `self.command` is `None`, tracking runs in-process through `track_box.track_box`, reusing
+        `self.source`, `self.backend`, and `self.frame_cache` so repeated runs skip process startup and
+        frame reloading. Otherwise `self.command` is launched as a subprocess and prints one JSON line per
+        frame. `tick` is called once for every frame after the first.
         """
+        if self.command is None:
+            from backend import get_backend
+            from track_box import RotatedBox, TrackBoxError, track_box as run_track_box
+            from useful_functions import FrameSource
+
+            start_box = RotatedBox(
+                start_shape.cx, start_shape.cy, start_shape.width, start_shape.height, start_shape.angle_deg
+            )
+            band = list(start_shape.band) if start_shape.band else None
+            backend = self.backend if self.backend is not None else get_backend(prefer_gpu=True)
+            owned_source = self.source is None
+            source = FrameSource(self.movie_path) if owned_source else self.source
+
+            def emit(frame: int, found: RotatedBox, cost: float) -> None:
+                shapes[frame] = replace(
+                    start_shape,
+                    cx=float(found.cx),
+                    cy=float(found.cy),
+                    width=float(found.width),
+                    height=float(found.height),
+                    angle_deg=float(found.angle),
+                )
+                costs[frame] = float(cost)
+                if frame != frame_order[0]:
+                    tick()
+
+            try:
+                run_track_box(
+                    source,
+                    frame_order,
+                    start_box,
+                    self.channel,
+                    self.position,
+                    self.maximum_angle,
+                    self.blur_sigma,
+                    backend,
+                    emit,
+                    band=band,
+                    band_width=start_shape.band_width,
+                    frame_cache=self.frame_cache,
+                )
+            except TrackBoxError as error:
+                raise ValueError(f"track-box stopped: {error}") from error
+            finally:
+                if owned_source:
+                    source.close()
+            return
+
         # Pass the frames and the starting box in the units track-box expects, which are the same pixels RegionShape uses.
         box = (start_shape.cx, start_shape.cy, start_shape.width, start_shape.height, start_shape.angle_deg)
         command = [

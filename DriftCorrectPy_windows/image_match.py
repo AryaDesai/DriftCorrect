@@ -159,24 +159,52 @@ def _search(la, lb, region, count, cy, cx, ry, rx, xp):
     """Try every whole offset within (ry, rx) of (cy, cx) and return (dy, dx, mismatch) of the best one. When `b`
     is moved by (dy, dx), pixel (y, x) of `a` meets pixel (y - dy, x - dx) of `b`. Both sides are first scaled to
     the same mean so that a change in brightness does not count."""
+    if count == 0:
+        return (0, 0, math.inf)
     h, w = la.pixels.shape
-    span_y, span_x = abs(cy) + ry, abs(cx) + rx
-    # Pad the later image with pixels that hold no data, so that every offset reads a full window.
-    pb = xp.zeros((h + 2 * span_y, w + 2 * span_x), dtype=xp.float32)
-    vb = xp.zeros((h + 2 * span_y, w + 2 * span_x), dtype=bool)
-    pb[span_y:span_y + h, span_x:span_x + w] = lb.pixels
-    vb[span_y:span_y + h, span_x:span_x + w] = lb.valid
     inside = region & la.valid
-    a = la.pixels
-    best = (0, 0, math.inf)
-    k0 = span_x - (cx + rx)
+
+    # Restrict the comparison to the tight bounding box of the valid region pixels so pixels outside the region
+    # are never padded, windowed, or summed.
+    row_has = inside.any(axis=1)
+    col_has = inside.any(axis=0)
+    row_has_cpu = row_has.get() if hasattr(row_has, "get") else row_has
+    col_has_cpu = col_has.get() if hasattr(col_has, "get") else col_has
+    ys = np.flatnonzero(row_has_cpu)
+    xs = np.flatnonzero(col_has_cpu)
+    if len(ys) == 0 or len(xs) == 0:
+        return (0, 0, math.inf)
+    y0, y1 = int(ys[0]), int(ys[-1])
+    x0, x1 = int(xs[0]), int(xs[-1])
+    rh, rw = y1 - y0 + 1, x1 - x0 + 1
+    a = la.pixels[y0:y1 + 1, x0:x1 + 1]
+    inside_crop = inside[y0:y1 + 1, x0:x1 + 1]
+
+    # Pad only the neighborhood of `lb` that the cropped region can touch across all tested (dy, dx) offsets.
+    by_min, by_max = y0 - (cy + ry), y1 - (cy - ry)
+    bx_min, bx_max = x0 - (cx + rx), x1 - (cx - rx)
+    ph, pw = rh + 2 * ry, rw + 2 * rx
+    pb = xp.zeros((ph, pw), dtype=xp.float32)
+    vb = xp.zeros((ph, pw), dtype=bool)
+    src_y0, src_y1 = max(0, by_min), min(h - 1, by_max)
+    src_x0, src_x1 = max(0, bx_min), min(w - 1, bx_max)
+    if src_y0 <= src_y1 and src_x0 <= src_x1:
+        dst_y0, dst_y1 = src_y0 - by_min, src_y1 - by_min + 1
+        dst_x0, dst_x1 = src_x0 - bx_min, src_x1 - bx_min + 1
+        pb[dst_y0:dst_y1, dst_x0:dst_x1] = lb.pixels[src_y0:src_y1 + 1, src_x0:src_x1 + 1]
+        vb[dst_y0:dst_y1, dst_x0:dst_x1] = lb.valid[src_y0:src_y1 + 1, src_x0:src_x1 + 1]
+
+    # Evaluate every row offset on the device and transfer the cost grid back to CPU once after the loop.
+    dys = range(cy - ry, cy + ry + 1)
     dxs = cx + rx - np.arange(2 * rx + 1)
-    for dy in range(cy - ry, cy + ry + 1):
+    cost_rows = []
+    for dy in dys:
         # All offsets along x for this row offset are compared at once.
-        rows = slice(span_y - dy, span_y - dy + h)
-        bw = _windows(pb[rows], w, k0, 2 * rx + 1, xp)
-        vw = _windows(vb[rows], w, k0, 2 * rx + 1, xp)
-        m = vw & inside[:, None, :]
+        r0 = (cy + ry) - dy
+        rows = slice(r0, r0 + rh)
+        bw = _windows(pb[rows], rw, 0, 2 * rx + 1, xp)
+        vw = _windows(vb[rows], rw, 0, 2 * rx + 1, xp)
+        m = vw & inside_crop[:, None, :]
         n = m.sum(axis=(0, 2))
         sa = (a[:, None, :] * m).sum(axis=(0, 2), dtype=xp.float64)
         sb = (bw * m).sum(axis=(0, 2), dtype=xp.float64)
@@ -185,8 +213,12 @@ def _search(la, lb, region, count, cy, cx, ry, rx, xp):
         kb = xp.where(ok, n / xp.where(ok, sb, 1), 0).astype(xp.float32)
         diff = (xp.abs(a[:, None, :] * ka[None, :, None] - bw * kb[None, :, None]) * m).sum(axis=(0, 2), dtype=xp.float64)
         # The sum of both sides after scaling is 2n.
-        cost = xp.where(ok, diff / xp.maximum(2 * n, 1), xp.inf)
-        cost = cost.get() if hasattr(cost, "get") else cost
+        cost_rows.append(xp.where(ok, diff / xp.maximum(2 * n, 1), xp.inf))
+
+    cost_grid = xp.stack(cost_rows)
+    cost_grid = cost_grid.get() if hasattr(cost_grid, "get") else cost_grid
+    best = (0, 0, math.inf)
+    for dy, cost in zip(dys, cost_grid):
         # The offsets run from the largest dx down, so the first minimum from the other end is the smallest dx.
         k = len(cost) - 1 - int(np.argmin(cost[::-1]))
         if cost[k] < best[2]:

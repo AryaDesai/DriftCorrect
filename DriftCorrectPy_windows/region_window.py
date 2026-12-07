@@ -43,14 +43,14 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import (
     QApplication, QComboBox, QDoubleSpinBox, QFileDialog, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsPolygonItem,
     QGraphicsScene, QGraphicsView, QHBoxLayout, QInputDialog, QLabel, QMessageBox, QPushButton, QSlider, QStyle,
-    QStyleOptionSlider, QVBoxLayout, QWidget,
+    QStyleFactory, QStyleOptionSlider, QVBoxLayout, QWidget,
 )
 
 from backend import get_backend
 from common_gui import Relay, line_edit
 from export_gui import MOVIE_FILTER
 from find_threshold import ProjectionSource
-from useful_functions import auto_contrast, stem_without_ome
+from useful_functions import FrameSource, auto_contrast, stem_without_ome
 from tracked_region import RegionShape, RegionTracker, Region, _wrap_angle_deg, region_names, region_path
 
 
@@ -61,13 +61,13 @@ DEFAULT_REGION_NAME = "region"
 DEFAULT_PIXEL_SIZE_UM = 1.0
 
 # The command that tracks the region. On a Mac it is the dc tool of the Mac version, built with
-# `swift build -c release --product dc` in DriftCorrect_mac. On other systems it is track_box.py next to this file,
-# run with this Python, which gives the same results and uses a CUDA GPU when there is one.
+# `swift build -c release --product dc` in DriftCorrect_mac. On other systems None runs track_box.py
+# in-process on the tracking thread with cached GPU frames, avoiding repeated process startup and file reads.
 HERE = Path(__file__).resolve().parent
 if sys.platform == "darwin":
-    TRACK_BOX_COMMAND = [str(HERE.parent / "DriftCorrect_mac" / ".build" / "release" / "dc"), "track-box"]
+    TRACK_BOX_COMMAND: list[str] | None = [str(HERE.parent / "DriftCorrect_mac" / ".build" / "release" / "dc"), "track-box"]
 else:
-    TRACK_BOX_COMMAND = [sys.executable, str(HERE / "track_box.py")]
+    TRACK_BOX_COMMAND = None
 
 # Pixels a box moves for one press of Shift + arrow, and for Ctrl+Shift + arrow.
 NUDGE_PX = 1.0
@@ -450,7 +450,7 @@ class RegionWindow(QWidget):
 
     def __init__(
         self, movie_path: Path | None, channel: int, name: str | None = None, method: str = "track",
-        track_command: list[str] = TRACK_BOX_COMMAND,
+        track_command: list[str] | None = TRACK_BOX_COMMAND,
     ) -> None:
         """Build the window and open `movie_path` when given.
 
@@ -481,11 +481,17 @@ class RegionWindow(QWidget):
         self._relay.done.connect(self._on_result)
 
         # Tracking runs on its own thread so frames can still be read and shown while it runs. `_tracking` is true
-        # while a run is in progress, and `_movie_path` is the open file that track-box reads.
+        # while a run is in progress, and `_movie_path` is the open file that track-box reads. When tracking runs
+        # in-process (`_track_command is None`), `_track_source` and `_track_cache` stay open on that thread so
+        # repeated keyframe edits reuse already blurred frames without reopening the movie.
         self._track_pool = ThreadPoolExecutor(max_workers=1)
         self._tracking = False
         self._track_again = False
         self._movie_path: Path | None = None
+        self._track_source: FrameSource | None = None
+        self._track_source_path: Path | None = None
+        self._track_cache: dict[int, object] = {}
+        self._track_cache_key: tuple[Path, int, int, float] | None = None
 
         # The open movie, its name without the extension, the position shown and its pixel size in µm along x and y.
         # `_region_name` names the region being edited, and `_region` is made when its first shape is drawn.
@@ -1049,14 +1055,27 @@ class RegionWindow(QWidget):
             return
         # The tracker uses the blur in the bar, its default rotation bound, and the channel the window was given,
         # at the position shown.
-        tracker = RegionTracker(
-            self._movie_path, self._track_command, blur_sigma=self._blur_box.value(), channel=self._track_channel,
-            position=self._position,
-        )
+        blur_sigma = self._blur_box.value()
         self._tracking = True
-        self._track_pool.submit(self._track_work, tracker, copy.deepcopy(self._region), self._region_path())
+        self._track_pool.submit(
+            self._track_work,
+            self._movie_path,
+            blur_sigma,
+            self._track_channel,
+            self._position,
+            copy.deepcopy(self._region),
+            self._region_path(),
+        )
 
-    def _track_work(self, tracker: RegionTracker, region: Region, path: Path) -> None:
+    def _track_work(
+        self,
+        movie_path: Path,
+        blur_sigma: float,
+        channel: int,
+        position: int,
+        region: Region,
+        path: Path,
+    ) -> None:
         """Tracking thread. Track `region` and send it with the error that stopped the run, if one did, and with
         `path`, the file it belongs to.
 
@@ -1066,6 +1085,33 @@ class RegionWindow(QWidget):
             self._relay.done.emit(("track_progress", None, (done, total)))
 
         try:
+            source: FrameSource | None = None
+            frame_cache: dict[int, object] | None = None
+            if self._track_command is None:
+                # Reuse one FrameSource and one cache of prepared frames across keyframe edits for the same movie,
+                # channel, position, and blur sigma.
+                if self._track_source is None or self._track_source_path != movie_path:
+                    if self._track_source is not None:
+                        self._track_source.close()
+                    self._track_source = FrameSource(movie_path)
+                    self._track_source_path = movie_path
+                cache_key = (movie_path, channel, position, float(blur_sigma))
+                if self._track_cache_key != cache_key:
+                    self._track_cache.clear()
+                    self._track_cache_key = cache_key
+                source = self._track_source
+                frame_cache = self._track_cache
+
+            tracker = RegionTracker(
+                movie_path,
+                self._track_command,
+                blur_sigma=blur_sigma,
+                channel=channel,
+                position=position,
+                source=source,
+                backend=self._backend if self._track_command is None else None,
+                frame_cache=frame_cache,
+            )
             tracker.track(region, on_progress=progress)
         except Exception as error:
             self._relay.done.emit(("track_error", None, (region, error, path)))
@@ -1073,9 +1119,12 @@ class RegionWindow(QWidget):
         self._relay.done.emit(("tracked", None, (region, None, path)))
 
     def closeEvent(self, event: QCloseEvent | None) -> None:
-        # Drop queued reads, wait for a running read or tracking run to finish, then close the movie file.
+        # Drop queued reads, wait for a running read or tracking run to finish, then close the movie files.
         self._pool.shutdown(wait=True, cancel_futures=True)
         self._track_pool.shutdown(wait=True, cancel_futures=True)
+        if self._track_source is not None:
+            self._track_source.close()
+            self._track_source = None
         if self._source is not None:
             self._source.close()
         super().closeEvent(event)
@@ -1098,6 +1147,13 @@ def main() -> None:
     args = parser.parse_args()
     track_command = [str(args.dc), "track-box"] if args.dc is not None else TRACK_BOX_COMMAND
     app = QApplication(sys.argv)
+    # Use the native Windows 11 style on Windows when available, and turn on dark mode so the yellow keyframe
+    # ticks on the frame slider stay clearly visible.
+    if sys.platform == "win32" and "windows11" in QStyleFactory.keys():
+        app.setStyle("windows11")
+    hints = app.styleHints()
+    if hints is not None:
+        hints.setColorScheme(Qt.ColorScheme.Dark)
     window = RegionWindow(args.movie, args.channel, args.name, method="interpolate" if args.interpolate else "track",
                           track_command=track_command)
     window.show()
